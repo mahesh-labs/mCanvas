@@ -15,8 +15,7 @@ ccache/
 # Python environment
 PythonEnv/
 
-# Krita source (upstream — track separately or as submodule)
-krita/
+# krita-beta is the upstream beta clone (not our fork)
 krita-beta/
 
 # Dependencies and tools
