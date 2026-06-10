@@ -1,0 +1,40 @@
+# Build directories
+_build/
+_install/
+_install_app/
+b_krita/
+i_krita/
+cache/
+ccache/
+
+# Compiled binaries and installers
+*.exe
+*.zip
+*.svgz
+
+# Python environment
+PythonEnv/
+
+# Krita source (upstream — track separately or as submodule)
+krita/
+krita-beta/
+
+# Dependencies and tools
+krita-deps-management/
+krita-nsis/
+llvm/
+ninja-win/
+nsis-3.05/
+
+# mCanvas installer build output
+mCanvasInstaller/
+
+# Misc generated/large assets
+splash.png
+splash.jpg
+mCanvas.png
+sc-apps-krita.svg
+
+# OS files
+Thumbs.db
+.DS_Store
