@@ -35,9 +35,11 @@
 
 #include <KConfigGroup>
 #include <KSharedConfig>
+#include <KoCanvasController.h>
 #include <KoColor.h>
 #include <KoDialog.h>
 #include <KoToolManager.h>
+#include <brushengine/kis_paintop_preset.h>
 
 #include <QAction>
 #include <QApplication>
