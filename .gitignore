@@ -2,6 +2,10 @@
 _build/
 _install/
 _install_app/
+_android_sdk/
+_android_tools/
+_android_work/
+_packaging/
 b_krita/
 i_krita/
 cache/

@@ -47,7 +47,11 @@ StyleConfig defaultConfig()
     cfg.accentColor = QColor(QStringLiteral("#3B82F6"));
     cfg.boxRadius = 20;
     cfg.hudOpacityPercent = 92;
+#ifdef Q_OS_ANDROID
+    cfg.hudButtonSize = 44;
+#else
     cfg.hudButtonSize = 36;
+#endif
     cfg.showSnapGuides = true;
     return cfg;
 }

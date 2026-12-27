@@ -3,6 +3,7 @@
  */
 
 #include "MCanvasTouchSlider.h"
+#include "MCanvasCompat.h"
 
 #include <QMouseEvent>
 #include <QPainter>
@@ -195,7 +196,7 @@ void MCanvasTouchSlider::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
         m_dragging = true;
-        updateFromPos(event->position());
+        updateFromPos(MCanvasCompat::eventLocalPos(event));
         event->accept();
     }
 }
@@ -203,7 +204,7 @@ void MCanvasTouchSlider::mousePressEvent(QMouseEvent *event)
 void MCanvasTouchSlider::mouseMoveEvent(QMouseEvent *event)
 {
     if (m_dragging) {
-        updateFromPos(event->position());
+        updateFromPos(MCanvasCompat::eventLocalPos(event));
         event->accept();
     }
 }

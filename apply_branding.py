@@ -75,6 +75,73 @@ def apply_icons() -> None:
 
         print(f"Updated branding icons in {variant_dir.relative_to(BASE_DIR)}")
 
+    # ===== Android APK Adaptive & Legacy Launcher Icons =====
+    apk_dir = KRITA_DIR / "packaging" / "android" / "apk"
+    if apk_dir.is_dir():
+        res_dir = apk_dir / "res"
+        bg_color = (14, 14, 17, 255)  # Obsidian Dark #0E0E11
+
+        def make_padded_icon(sz: int, pad_ratio: float = 0.16) -> Image.Image:
+            canvas = Image.new("RGBA", (sz, sz), bg_color)
+            inner = max(1, int(sz * (1.0 - 2.0 * pad_ratio)))
+            fg = master_img.resize((inner, inner), Image.Resampling.LANCZOS)
+            offset = (sz - inner) // 2
+            canvas.alpha_composite(fg, (offset, offset))
+            return canvas
+
+        # Play Store 512x512 icons
+        ps_icon = make_padded_icon(512, 0.18)
+        for name in ("ic_launcher-playstore.png", "ic_launcher_next-playstore.png"):
+            ps_icon.save(apk_dir / name, format="PNG")
+
+        # Adaptive icon foreground (432x432 with safe-zone padding) + Obsidian background
+        nodpi_dir = res_dir / "drawable-nodpi"
+        nodpi_dir.mkdir(parents=True, exist_ok=True)
+        fg_canvas = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
+        fg_mark = master_img.resize((224, 224), Image.Resampling.LANCZOS)
+        fg_canvas.alpha_composite(fg_mark, (104, 104))
+        fg_canvas.save(nodpi_dir / "mcanvas_launcher_fg.png", format="PNG")
+
+        for xml_name in ("ic_launcher.xml", "ic_launcher_round.xml", "ic_launcher_next.xml", "ic_launcher_next_round.xml"):
+            xml_path = res_dir / "mipmap-anydpi-v26" / xml_name
+            if xml_path.parent.is_dir():
+                xml_path.write_text(
+                    '<?xml version="1.0" encoding="utf-8"?>\n'
+                    '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                    '    <background android:drawable="@color/ic_launcher_background"/>\n'
+                    '    <foreground android:drawable="@drawable/mcanvas_launcher_fg"/>\n'
+                    '</adaptive-icon>\n',
+                    encoding="utf-8",
+                )
+
+        for bg_xml in ("ic_launcher_background.xml", "ic_launcher_next_background.xml"):
+            bg_path = res_dir / "values" / bg_xml
+            if bg_path.parent.is_dir():
+                bg_path.write_text(
+                    '<?xml version="1.0" encoding="utf-8"?>\n'
+                    '<resources>\n'
+                    f'    <color name="{bg_path.stem}">#0E0E11</color>\n'
+                    '</resources>\n',
+                    encoding="utf-8",
+                )
+
+        android_densities = {
+            "mipmap-mdpi": 48,
+            "mipmap-hdpi": 72,
+            "mipmap-xhdpi": 96,
+            "mipmap-xxhdpi": 144,
+            "mipmap-xxxhdpi": 192,
+        }
+        for folder, sz in android_densities.items():
+            d = res_dir / folder
+            if not d.is_dir():
+                continue
+            icon_img = make_padded_icon(sz, 0.16)
+            for fname in ("ic_launcher.webp", "ic_launcher_round.webp", "ic_launcher_next.webp", "ic_launcher_next_round.webp"):
+                icon_img.save(d / fname, format="WEBP", quality=95)
+
+        print(f"Updated Android launcher icons in {apk_dir.relative_to(BASE_DIR)}")
+
 
 def apply_text_rebranding() -> None:
     subprocess.run(["python3", str(BASE_DIR / "rebrand.py")], check=True)

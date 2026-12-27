@@ -4,11 +4,14 @@
 
 #include "MCanvasOverlay.h"
 
+#include "MCanvasCompat.h"
 #include "MCanvasGalleryWidget.h"
+#include "MCanvasNotifications.h"
 #include "MCanvasPopover.h"
 #include "MCanvasSheets.h"
 #include "MCanvasTheme.h"
 #include "MCanvasTouchSlider.h"
+#include "MCanvasUpdater.h"
 
 #include "KisDocument.h"
 #include "KisMainWindow.h"
@@ -50,6 +53,7 @@
 #include <QFrame>
 #include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -90,7 +94,7 @@ namespace {
 
 void applyX11WindowIdentity(QWidget *window)
 {
-#ifdef HAVE_X11
+#if defined(HAVE_X11) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0) && !defined(Q_OS_ANDROID)
     if (!window) {
         return;
     }
@@ -216,6 +220,57 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
     buildBottomContextPill();
     buildTimelineDrawer();
     buildPureCanvasRestorePill();
+
+    // Cross-platform In-App Toast & Popup Notification Host + Updater hook
+    m_toastHost = new MCanvasToastHost(m_mainWindow);
+    MCanvasUpdater::instance()->setHostWindow(m_mainWindow);
+    connect(MCanvasNotificationManager::instance(), &MCanvasNotificationManager::toastRequested,
+            this, [this](const MCanvasNotificationItem &item) {
+                if (m_toastHost) {
+                    m_toastHost->showToast(item);
+                }
+            });
+    connect(MCanvasNotificationManager::instance(), &MCanvasNotificationManager::popupRequested,
+            this, [this](const QString &title,
+                         const QString &message,
+                         MCanvasNoticeKind kind,
+                         const QString &primaryLabel,
+                         const std::function<void()> &primaryAction,
+                         const QString &secondaryLabel,
+                         const std::function<void()> &secondaryAction) {
+                if (!m_mainWindow) return;
+                auto *dlg = new MCanvasPopupDialog(title, message, kind, m_mainWindow);
+                dlg->setAttribute(Qt::WA_DeleteOnClose, true);
+                if (!primaryLabel.isEmpty() || primaryAction) {
+                    dlg->setPrimaryAction(primaryLabel, primaryAction, true);
+                }
+                if (!secondaryLabel.isEmpty() || secondaryAction) {
+                    dlg->setSecondaryAction(secondaryLabel, secondaryAction, true);
+                }
+                dlg->show();
+                dlg->raise();
+            });
+    connect(MCanvasNotificationManager::instance(), &MCanvasNotificationManager::historyChanged,
+            this, [this]() {
+                if (!m_notifBtn) return;
+                const int unread = MCanvasNotificationManager::instance()->unreadCount();
+                m_notifBtn->setToolTip(unread > 0
+                                           ? tr("Notifications (%1 unread)").arg(unread)
+                                           : tr("Notifications & Updates"));
+                if (unread > 0) {
+                    const QString accent = MCanvasTheme::loadConfig().accentColor.name();
+                    m_notifBtn->setStyleSheet(QStringLiteral(
+                        "QToolButton#mcanvasIconBtn { border: 2px solid %1; }").arg(accent));
+                } else {
+                    m_notifBtn->setStyleSheet(QString());
+                }
+            });
+
+    // Non-blocking startup check for updates & remote announcements (all platforms)
+    QTimer::singleShot(4000, this, []() {
+        MCanvasUpdater::instance()->checkForUpdates(false);
+        MCanvasNotificationManager::instance()->fetchRemoteAnnouncements();
+    });
 
     connect(MCanvasTheme::Notifier::instance(), &MCanvasTheme::Notifier::styleChanged,
             this, &MCanvasOverlay::reloadCustomStyleSettings);
@@ -422,6 +477,22 @@ void MCanvasOverlay::buildTopPills()
         }
     });
 
+    m_notifBtn = makeIconBtn(QStringLiteral("notifications"), QStringLiteral("🔔"), tr("Notifications & Updates"), m_leftPill, true);
+    connect(m_notifBtn, &QToolButton::clicked, this, [this]() {
+        if (m_popover->isVisible() && m_popover->activeKey() == QStringLiteral("sheet:notifications")) {
+            closePopover();
+            return;
+        }
+        auto *sheet = new MCanvasNotificationsSheet();
+        connect(sheet, &MCanvasNotificationsSheet::requestClosePopover, this, &MCanvasOverlay::closePopover);
+        connect(sheet, &MCanvasNotificationsSheet::requestCheckUpdates, this, []() {
+            MCanvasUpdater::instance()->checkForUpdates(true);
+        });
+        m_popover->hostCustomWidget(sheet, tr("Notifications & Updates"), QStringLiteral("sheet:notifications"));
+        m_popover->showAnchored(m_leftPill->geometry(), QSize(340, 440), popoverAlignForBox(HudBoxId::MenuBox));
+        syncBrushAndUndoState();
+    });
+
     // Integrated Document & Auto-Save status inside the single unified Menu HUD
     m_docDivider = new QFrame(m_leftPill);
     m_docDivider->setFixedSize(1, 20);
@@ -485,6 +556,7 @@ void MCanvasOverlay::buildTopPills()
     m_leftLayout->addWidget(m_toolsBtn, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_filtersBtn, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_searchBtn, 0, Qt::AlignCenter);
+    m_leftLayout->addWidget(m_notifBtn, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_docDivider, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_docStatusWrap, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_leftGrip, 0, Qt::AlignCenter); // Drag handle at END!
@@ -1458,11 +1530,19 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
     if (!doc->path().isEmpty()) {
         ok = doc->save(false, nullptr);
     } else {
+#ifdef Q_OS_ANDROID
+        QString baseDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (baseDir.isEmpty()) {
+            baseDir = QDir::homePath();
+        }
+        QDir mcanvasDir(baseDir + QStringLiteral("/artworks"));
+#else
         QString baseDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
         if (baseDir.isEmpty()) {
             baseDir = QDir::homePath();
         }
         QDir mcanvasDir(baseDir + QStringLiteral("/mCanvas"));
+#endif
         if (!mcanvasDir.exists()) {
             mcanvasDir.mkpath(QStringLiteral("."));
         }
@@ -1609,7 +1689,11 @@ void MCanvasOverlay::syncChromeState()
 
     m_leftPill->setVisible(showCanvasHud);
     m_rightPill->setVisible(showCanvasHud);
+#ifdef Q_OS_ANDROID
+    m_winControlsPill->setVisible(false);
+#else
     m_winControlsPill->setVisible(showCanvasHud);
+#endif
     m_edgeRail->setVisible(showCanvasHud);
     m_restoreHudBtn->setVisible(showPureRestore);
 
@@ -1652,9 +1736,13 @@ void MCanvasOverlay::updateGeometry()
     const int margin = 12;
     const int gap = 8;
 
-    // 1. Frameless Window Controls always anchor at Top-Right
+    // 1. Frameless Window Controls always anchor at Top-Right (hidden on Android)
     m_winControlsPill->adjustSize();
+#ifdef Q_OS_ANDROID
+    m_winControlsPill->setGeometry(w - margin, margin, 0, 0);
+#else
     m_winControlsPill->move(qMax(margin, w - m_winControlsPill->width() - margin), margin);
+#endif
 
     // 2. Bottom Animation Timeline Drawer spans the full bottom edge when open
     if (m_timelineDrawer->isVisible()) {
@@ -1750,6 +1838,9 @@ void MCanvasOverlay::updateGeometry()
 
     if (m_popover->isVisible()) {
         m_popover->repositionInParent();
+    }
+    if (m_toastHost && m_toastHost->isVisible()) {
+        m_toastHost->repositionInParent();
     }
 }
 
@@ -1862,6 +1953,9 @@ void MCanvasOverlay::syncBrushAndUndoState()
     m_actionsBtn->setChecked(popKey == QStringLiteral("sheet:actions"));
     m_filtersBtn->setChecked(popKey == QStringLiteral("sheet:filters"));
     m_toolsBtn->setChecked(popKey == QStringLiteral("sheet:tools"));
+    if (m_notifBtn) {
+        m_notifBtn->setChecked(popKey == QStringLiteral("sheet:notifications"));
+    }
     m_addDockerBtn->setChecked(popKey == QStringLiteral("sheet:dockerpicker"));
     m_toolOptsBtn->setChecked(popKey == QStringLiteral("docker:sharedtooldocker"));
 
@@ -2062,6 +2156,10 @@ void MCanvasOverlay::closePopover()
 
 void MCanvasOverlay::applyFramelessWindow(bool frameless)
 {
+#ifdef Q_OS_ANDROID
+    Q_UNUSED(frameless);
+    return;
+#else
     if (!m_mainWindow) {
         return;
     }
@@ -2080,6 +2178,7 @@ void MCanvasOverlay::applyFramelessWindow(bool frameless)
         }
     }
     applyX11WindowIdentity(m_mainWindow);
+#endif
 }
 
 Qt::Edges MCanvasOverlay::resizeEdgesForWidget(QWidget *w, const QPoint &localPos) const
@@ -2206,6 +2305,28 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
         return QObject::eventFilter(watched, event);
     }
 
+#ifdef Q_OS_ANDROID
+    // Android Back Button: Popover -> Animation Timeline -> Gallery
+    if (event->type() == QEvent::KeyRelease) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (ke->key() == Qt::Key_Back) {
+            if (m_popover && m_popover->isVisible()) {
+                closePopover();
+                return true;
+            }
+            if (m_timelineDrawer && m_timelineDrawer->isVisible()) {
+                closeTimelineDrawer();
+                return true;
+            }
+            if (isCanvasVisible()) {
+                if (m_autoSaveEnabled) performAutoSave(true);
+                m_mainWindow->showWelcomeScreen(true);
+                return true;
+            }
+        }
+    }
+#endif
+
     // ===== Draggable & Snappable HUD Box Handling (MenuBox, ToolsBox, SlidersBox) =====
     auto detectHudBoxFor = [this](QObject *obj) -> HudBoxId {
         if (obj == m_leftGrip || obj == m_leftPill) return HudBoxId::MenuBox;
@@ -2217,7 +2338,7 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
     if (m_dragBoxId != HudBoxId::None) {
         if (event->type() == QEvent::MouseMove) {
             auto *me = static_cast<QMouseEvent *>(event);
-            const QPoint gpos = me->globalPosition().toPoint();
+            const QPoint gpos = MCanvasCompat::eventGlobalPos(me);
             if (!m_boxDragging && (gpos - m_dragStartGlobalPos).manhattanLength() >= 6) {
                 m_boxDragging = true;
                 closePopover();
@@ -2265,7 +2386,7 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
                 if (box) {
                     m_dragBoxId = boxId;
                     m_boxDragging = false;
-                    m_dragStartGlobalPos = me->globalPosition().toPoint();
+                    m_dragStartGlobalPos = MCanvasCompat::eventGlobalPos(me);
                     m_dragBoxStartPos = box->pos();
                     m_pendingDockState = boxDockState(boxId);
                     return true;
@@ -2281,12 +2402,12 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
             if (me->button() == Qt::LeftButton) {
                 m_colorPressActive = true;
                 m_colorDragging = false;
-                m_colorPressGlobalPos = me->globalPosition().toPoint();
+                m_colorPressGlobalPos = MCanvasCompat::eventGlobalPos(me);
                 return true;
             }
         } else if (event->type() == QEvent::MouseMove && m_colorPressActive) {
             auto *me = static_cast<QMouseEvent *>(event);
-            const QPoint gpos = me->globalPosition().toPoint();
+            const QPoint gpos = MCanvasCompat::eventGlobalPos(me);
             if (!m_colorDragging && (gpos - m_colorPressGlobalPos).manhattanLength() >= 10) {
                 m_colorDragging = true;
                 closePopover();
@@ -2311,7 +2432,7 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
             m_colorDragging = false;
             m_colorDropBubble->hide();
             if (wasDragging) {
-                performColorDropAt(me->globalPosition().toPoint());
+                performColorDropAt(MCanvasCompat::eventGlobalPos(me));
             } else {
                 togglePopoverDocker(
                     {QStringLiteral("WideGamutColorSelector"),
@@ -2335,6 +2456,7 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
         }
     }
 
+#ifndef Q_OS_ANDROID
     // Drag & 8-edge resize for frameless custom dialogs
     if (event->type() == QEvent::MouseButtonPress) {
         auto *me = static_cast<QMouseEvent *>(event);
@@ -2348,7 +2470,7 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
                             dlg->windowHandle()->startSystemMove();
                             return true;
                         }
-                        const QPoint dlgPos = dlg->mapFromGlobal(me->globalPosition().toPoint());
+                        const QPoint dlgPos = dlg->mapFromGlobal(MCanvasCompat::eventGlobalPos(me));
                         const Qt::Edges edges = resizeEdgesForWidget(dlg, dlgPos);
                         if (edges != Qt::Edges()) {
                             dlg->windowHandle()->startSystemResize(edges);
@@ -2384,7 +2506,7 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
         auto *me = static_cast<QMouseEvent *>(event);
         QWidget *w = qobject_cast<QWidget *>(watched);
         if (w && w->window() == m_mainWindow && me->button() == Qt::LeftButton) {
-            const QPoint localPos = m_mainWindow->mapFromGlobal(me->globalPosition().toPoint());
+            const QPoint localPos = m_mainWindow->mapFromGlobal(MCanvasCompat::eventGlobalPos(me));
             const Qt::Edges edges = resizeEdgesAt(localPos);
             if (edges != Qt::Edges() && m_mainWindow->windowHandle()) {
                 m_mainWindow->windowHandle()->startSystemResize(edges);
@@ -2392,17 +2514,18 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
             }
         }
     }
+#endif
 
     if (event->type() == QEvent::MouseButtonPress && m_popover && m_popover->isVisible() && !m_popover->isPinned()) {
         auto *me = static_cast<QMouseEvent *>(event);
         QWidget *w = qobject_cast<QWidget *>(watched);
         if (w && w->window() == m_mainWindow) {
-            const QPoint localPos = m_mainWindow->mapFromGlobal(me->globalPosition().toPoint());
+            const QPoint localPos = m_mainWindow->mapFromGlobal(MCanvasCompat::eventGlobalPos(me));
             const bool insideChrome =
                 m_popover->geometry().contains(localPos) ||
                 m_leftPill->geometry().contains(localPos) ||
                 m_rightPill->geometry().contains(localPos) ||
-                m_winControlsPill->geometry().contains(localPos) ||
+                (m_winControlsPill->isVisible() && m_winControlsPill->geometry().contains(localPos)) ||
                 m_edgeRail->geometry().contains(localPos) ||
                 (m_bottomPill->isVisible() && m_bottomPill->geometry().contains(localPos)) ||
                 (m_timelineDrawer->isVisible() && m_timelineDrawer->geometry().contains(localPos));

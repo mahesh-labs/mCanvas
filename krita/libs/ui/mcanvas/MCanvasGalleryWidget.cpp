@@ -202,6 +202,7 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     });
     header->addWidget(newBtn);
 
+#ifndef Q_OS_ANDROID
     // Subtle divider + custom frameless window controls (Min / Max / Close)
     auto *sep = new QFrame(m_headerBar);
     sep->setFixedSize(1, 22);
@@ -242,6 +243,7 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     header->addWidget(minBtn);
     header->addWidget(maxBtn);
     header->addWidget(closeBtn);
+#endif
 
     root->addWidget(m_headerBar);
 
@@ -417,6 +419,7 @@ void MCanvasGalleryWidget::showEvent(QShowEvent *event)
 
 bool MCanvasGalleryWidget::eventFilter(QObject *watched, QEvent *event)
 {
+#ifndef Q_OS_ANDROID
     if (watched == m_headerBar && m_mainWindow) {
         if (event->type() == QEvent::MouseButtonDblClick) {
             if (m_mainWindow->isMaximized()) {
@@ -434,6 +437,7 @@ bool MCanvasGalleryWidget::eventFilter(QObject *watched, QEvent *event)
             }
         }
     }
+#endif
     return QWidget::eventFilter(watched, event);
 }
 

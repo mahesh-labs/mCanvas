@@ -15,6 +15,7 @@
 class KisMainWindow;
 class MCanvasGalleryWidget;
 class MCanvasPopover;
+class MCanvasToastHost;
 class MCanvasTouchSlider;
 class KoColor;
 class QAction;
@@ -191,6 +192,8 @@ private:
     QToolButton *m_filtersBtn {nullptr};
     QToolButton *m_toolsBtn {nullptr};
     QToolButton *m_searchBtn {nullptr};
+    QToolButton *m_notifBtn {nullptr};
+    MCanvasToastHost *m_toastHost {nullptr};
 
     // ToolsBox icon buttons + dynamic user-pinned docker buttons
     QToolButton *m_brushBtn {nullptr};

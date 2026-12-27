@@ -4,6 +4,9 @@
 
 #include "MCanvasPreferencesTab.h"
 
+#include "MCanvasNotifications.h"
+#include "MCanvasUpdater.h"
+
 #include <KConfigGroup>
 #include <KSharedConfig>
 
@@ -267,6 +270,41 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
     animForm->addRow(tr("Auto-Save"), asRow);
 
     root->addWidget(animCard);
+
+    // ===== Section 4: Updates & In-App Notifications (All Platforms) =====
+    root->addWidget(makePrefsSection(tr("Updates & Notifications"), content));
+
+    auto *updCard = new QFrame(content);
+    updCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *updLayout = new QVBoxLayout(updCard);
+    updLayout->setContentsMargins(16, 14, 16, 14);
+    updLayout->setSpacing(10);
+
+    m_autoUpdateCheck = new QCheckBox(tr("Automatically check for new mCanvas releases on startup"), updCard);
+    m_autoUpdateCheck->setChecked(grp.readEntry(QStringLiteral("AutoCheckUpdates"), true));
+    updLayout->addWidget(m_autoUpdateCheck);
+
+    m_remoteNotifCheck = new QCheckBox(tr("Receive in-app release announcements & notifications"), updCard);
+    m_remoteNotifCheck->setChecked(grp.readEntry(QStringLiteral("RemoteNotificationsEnabled"), true));
+    updLayout->addWidget(m_remoteNotifCheck);
+
+    auto *verRow = new QHBoxLayout();
+    auto *verLbl = new QLabel(
+        tr("Installed: mCanvas v%1 (%2 • %3)")
+            .arg(MCanvasUpdater::currentVersion(),
+                 MCanvasNotificationManager::currentPlatformTag(),
+                 MCanvasUpdater::currentAbiTag()),
+        updCard);
+    auto *checkNowBtn = new QPushButton(tr("Check for Updates"), updCard);
+    checkNowBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    connect(checkNowBtn, &QPushButton::clicked, this, []() {
+        MCanvasUpdater::instance()->checkForUpdates(true);
+    });
+    verRow->addWidget(verLbl, 1);
+    verRow->addWidget(checkNowBtn);
+    updLayout->addLayout(verRow);
+
+    root->addWidget(updCard);
     root->addStretch(1);
 
     scroll->setWidget(content);
@@ -403,6 +441,12 @@ void MCanvasPreferencesTab::save()
     grp.writeEntry(QStringLiteral("AutoSaveEnabled"), m_autoSaveCheck->isChecked());
     grp.writeEntry(QStringLiteral("AutoSaveIntervalSec"), m_autoSaveIntervalCombo->currentData().toInt());
     grp.writeEntry(QStringLiteral("TimelineThumbMode"), m_thumbModeCombo->currentData().toInt());
+    if (m_autoUpdateCheck) {
+        grp.writeEntry(QStringLiteral("AutoCheckUpdates"), m_autoUpdateCheck->isChecked());
+    }
+    if (m_remoteNotifCheck) {
+        grp.writeEntry(QStringLiteral("RemoteNotificationsEnabled"), m_remoteNotifCheck->isChecked());
+    }
     grp.sync();
 
     // Defer the single global stylesheet update until AFTER KisDlgPreferences closes
@@ -421,4 +465,6 @@ void MCanvasPreferencesTab::revert()
 void MCanvasPreferencesTab::setDefault()
 {
     loadFromConfig(MCanvasTheme::defaultConfig(), true, 60, 1);
+    if (m_autoUpdateCheck) m_autoUpdateCheck->setChecked(true);
+    if (m_remoteNotifCheck) m_remoteNotifCheck->setChecked(true);
 }

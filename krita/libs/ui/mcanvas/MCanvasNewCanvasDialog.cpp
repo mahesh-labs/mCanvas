@@ -878,6 +878,7 @@ void MCanvasNewCanvasDialog::onOpenKritaTemplates()
 
 bool MCanvasNewCanvasDialog::eventFilter(QObject *watched, QEvent *event)
 {
+#ifndef Q_OS_ANDROID
     if (watched == m_dragHeader && event->type() == QEvent::MouseButtonPress) {
         auto *me = static_cast<QMouseEvent *>(event);
         if (me->button() == Qt::LeftButton && windowHandle()) {
@@ -885,5 +886,6 @@ bool MCanvasNewCanvasDialog::eventFilter(QObject *watched, QEvent *event)
             return true;
         }
     }
+#endif
     return QDialog::eventFilter(watched, event);
 }

@@ -72,6 +72,9 @@ private:
     QComboBox *m_thumbModeCombo {nullptr};
     QCheckBox *m_autoSaveCheck {nullptr};
     QComboBox *m_autoSaveIntervalCombo {nullptr};
+
+    QCheckBox *m_autoUpdateCheck {nullptr};
+    QCheckBox *m_remoteNotifCheck {nullptr};
 };
 
 #endif // MCANVAS_PREFERENCES_TAB_H

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "notifications": [
+    {
+      "id": "welcome-mcanvas-v1",
+      "title": "Welcome to mCanvas Studio",
+      "message": "Drag any HUD box by its end grip to dock anywhere along the borders, customize accent color & curve radius in Settings → mCanvas, and check here anytime for in-app updates.",
+      "kind": "announcement",
+      "platforms": ["all"],
+      "popup": false,
+      "actionLabel": "",
+      "actionUrl": ""
+    }
+  ]
+}

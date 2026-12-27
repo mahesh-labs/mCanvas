@@ -52,6 +52,8 @@ set(kritaui_LIB_SRCS
     canvas/KisCanvasState.cpp
 
     mcanvas/MCanvasTheme.cpp
+    mcanvas/MCanvasNotifications.cpp
+    mcanvas/MCanvasUpdater.cpp
     mcanvas/MCanvasPreferencesTab.cpp
     mcanvas/MCanvasTouchSlider.cpp
     mcanvas/MCanvasPopover.cpp
