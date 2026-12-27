@@ -13,6 +13,26 @@ on:
         required: true
         default: true
         type: boolean
+      build_android:
+        description: "Build Android APKs (arm64-v8a, x86_64, armeabi-v7a)"
+        required: false
+        default: true
+        type: boolean
+      build_linux:
+        description: "Build Linux x86_64 AppImage (Qt6)"
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: "Build Windows x64 Portable ZIP"
+        required: false
+        default: true
+        type: boolean
+      build_macos:
+        description: "Build macOS DMG"
+        required: false
+        default: true
+        type: boolean
   push:
     tags:
       - "v*"
@@ -26,6 +46,7 @@ jobs:
   # ==========================================================================
   build-android:
     name: Android APK (${{ matrix.abi }})
+    if: github.event_name != 'workflow_dispatch' || inputs.build_android
     runs-on: ubuntu-22.04
     timeout-minutes: 150
     strategy:
@@ -47,7 +68,6 @@ jobs:
       KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
       KDECI_SKIP_ECM_ANDROID_TOOLCHAIN: "True"
       KDECI_CACHE_PATH: /tmp/kdeci-android-cache
-      KDECI_CC_CACHE: /tmp/kdeci-android-ccache
       KDECI_WORKDIR_PATH: /tmp/mcanvas-android-wd
       KRITACI_ANDROID_PACKAGE_TYPE: debug
 
@@ -55,7 +75,7 @@ jobs:
       - name: Free disk space on runner
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          mkdir -p "${KDECI_CACHE_PATH}" "${KDECI_CC_CACHE}" "${KDECI_WORKDIR_PATH}"
+          mkdir -p "${KDECI_CACHE_PATH}" "${KDECI_WORKDIR_PATH}"
           df -h
 
       - name: Checkout mCanvas
@@ -135,6 +155,7 @@ jobs:
   # ==========================================================================
   build-linux:
     name: Linux x86_64 AppImage
+    if: github.event_name != 'workflow_dispatch' || inputs.build_linux
     runs-on: ubuntu-22.04
     timeout-minutes: 150
     env:
@@ -143,14 +164,13 @@ jobs:
       KDECI_PACKAGE_PROJECT: teams/ci-artifacts/krita-appimage
       KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
       KDECI_CACHE_PATH: /tmp/kdeci-linux-cache
-      KDECI_CC_CACHE: /tmp/kdeci-linux-ccache
       APPIMAGE_EXTRACT_AND_RUN: "1"
 
     steps:
       - name: Free disk space on runner
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          mkdir -p "${KDECI_CACHE_PATH}" "${KDECI_CC_CACHE}"
+          mkdir -p "${KDECI_CACHE_PATH}"
           df -h
 
       - name: Checkout mCanvas
@@ -158,11 +178,17 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Install Linux build tools
+      - name: Install Linux build tools (GCC 13 + GLIBCXX_3.4.32 + AppImage tools)
         run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake ccache python3-venv python3-pip extra-cmake-modules gettext \
+          sudo apt-get install -y gcc-13 g++-13 libstdc++6 ninja-build cmake python3-venv python3-pip \
+            extra-cmake-modules gettext zsync patchelf squashfs-tools \
             libgl1-mesa-dev libxi-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev desktop-file-utils file
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
+          gcc --version
+          strings /lib/x86_64-linux-gnu/libstdc++.so.6 | grep GLIBCXX_3.4.32
 
       - name: Fetch KDE Krita Linux Qt6 dependency tooling
         working-directory: krita
@@ -177,6 +203,8 @@ jobs:
       - name: Build mCanvas for Linux (Qt6)
         working-directory: krita
         env:
+          CC: /usr/bin/gcc-13
+          CXX: /usr/bin/g++-13
           KDECI_REPO_METADATA_PATH: ${{ github.workspace }}/krita/krita-deps-management/repo-metadata
           KDECI_EXTRA_CMAKE_ARGS: "-DBUILD_WITH_QT6=ON -DALLOW_UNSTABLE=QT6 -DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF -DKRITA_DEVS=OFF"
         run: |
@@ -214,10 +242,11 @@ jobs:
           retention-days: 30
 
   # ==========================================================================
-  # 3. WINDOWS x64 Portable ZIP
+  # 3. WINDOWS x64 Portable ZIP (Clang 21 / llvm-mingw UCRT)
   # ==========================================================================
   build-windows:
     name: Windows x64 Portable
+    if: github.event_name != 'workflow_dispatch' || inputs.build_windows
     runs-on: windows-2022
     timeout-minutes: 180
     env:
@@ -226,16 +255,26 @@ jobs:
       KDECI_PACKAGE_PROJECT: teams/ci-artifacts/krita-windows
       KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
       KDECI_CACHE_PATH: C:\kdeci-win-cache
-      KDECI_CC_CACHE: C:\kdeci-win-ccache
       KRITACI_SKIP_DEBUG_PACKAGE: "True"
       KRITACI_BUILD_INSTALLERS: "False"
       PYTHONUTF8: "1"
 
     steps:
-      - name: Prepare cache directories
+      - name: Prepare cache & install llvm-mingw (Clang 21) + Ninja
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path $env:KDECI_CACHE_PATH, $env:KDECI_CC_CACHE | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:KDECI_CACHE_PATH | Out-Null
+          choco install -y ninja
+          $llvmZip = "C:\llvm-mingw.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20251216/llvm-mingw-20251216-ucrt-x86_64.zip" -OutFile $llvmZip
+          7z x $llvmZip -oC:\ -y | Out-Null
+          Remove-Item $llvmZip -Force
+          $mingwBin = "C:\llvm-mingw-20251216-ucrt-x86_64\bin"
+          "$mingwBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MINGW_BIN_DIR=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$mingwBin\clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXX=$mingwBin\clang++.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$mingwBin\clang++.exe" --version
 
       - name: Checkout mCanvas
         uses: actions/checkout@v4
@@ -292,7 +331,8 @@ jobs:
   # ==========================================================================
   build-macos:
     name: macOS DMG
-    runs-on: macos-14
+    if: github.event_name != 'workflow_dispatch' || inputs.build_macos
+    runs-on: macos-15
     timeout-minutes: 150
     env:
       KDECI_BUILD_TYPE: Release
@@ -300,14 +340,15 @@ jobs:
       KDECI_PACKAGE_PROJECT: teams/ci-artifacts/krita-macos
       KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
       KDECI_CACHE_PATH: /tmp/kdeci-macos-cache
-      KDECI_CC_CACHE: /tmp/kdeci-macos-ccache
       KDECI_ONLY_BUILD: "True"
       MACOSX_DEPLOYMENT_TARGET: "12"
       QMAKE_MACOSX_DEPLOYMENT_TARGET: "12"
 
     steps:
-      - name: Prepare cache directories
-        run: mkdir -p "${KDECI_CACHE_PATH}" "${KDECI_CC_CACHE}"
+      - name: Prepare cache directories & install ninja
+        run: |
+          mkdir -p "${KDECI_CACHE_PATH}"
+          which ninja || brew install ninja
 
       - name: Checkout mCanvas
         uses: actions/checkout@v4
