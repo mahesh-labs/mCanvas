@@ -7,10 +7,10 @@ i_krita/
 cache/
 ccache/
 
-# Compiled binaries and installers
-*.exe
-*.zip
-*.svgz
+# Compiled binaries and installers (root-level only so krita/ resources & .svgz icons are tracked!)
+/*.exe
+/*.zip
+/*.svgz
 
 # Python environment
 PythonEnv/
@@ -28,11 +28,11 @@ nsis-3.05/
 # mCanvas installer build output
 mCanvasInstaller/
 
-# Misc generated/large assets
-splash.png
-splash.jpg
-mCanvas.png
-sc-apps-krita.svg
+# Misc generated/large assets (root-level only)
+/splash.png
+/splash.jpg
+/mCanvas.png
+/sc-apps-krita.svg
 
 # OS files
 Thumbs.db

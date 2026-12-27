@@ -1,0 +1,424 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "MCanvasPreferencesTab.h"
+
+#include <KConfigGroup>
+#include <KSharedConfig>
+
+#include <QApplication>
+#include <QButtonGroup>
+#include <QCheckBox>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QFormLayout>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSlider>
+#include <QTimer>
+#include <QVBoxLayout>
+
+namespace {
+
+QLabel *makePrefsSection(const QString &title, QWidget *parent)
+{
+    auto *lbl = new QLabel(title.toUpper(), parent);
+    lbl->setStyleSheet(QStringLiteral(
+        "color: #8E8E93; font-size: 11px; font-weight: 700; letter-spacing: 0.9px; "
+        "padding-top: 6px; background: transparent; border: none;"));
+    return lbl;
+}
+
+} // namespace
+
+MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
+    : QWidget(parent)
+{
+    const MCanvasTheme::StyleConfig initialStyle = MCanvasTheme::loadConfig();
+    KConfigGroup grp = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+    const bool initialAutoSaveEnabled = grp.readEntry(QStringLiteral("AutoSaveEnabled"), true);
+    const int initialAutoSaveInterval = qBound(15, grp.readEntry(QStringLiteral("AutoSaveIntervalSec"), 60), 1800);
+    const int initialThumbMode = qBound(0, grp.readEntry(QStringLiteral("TimelineThumbMode"), 1), 3);
+
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+
+    auto *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+
+    auto *content = new QWidget(scroll);
+    auto *root = new QVBoxLayout(content);
+    root->setContentsMargins(6, 4, 12, 16);
+    root->setSpacing(12);
+
+    // ===== Instant Local HUD Live Preview Card (0ms updates while dragging!) =====
+    m_previewCanvas = new QFrame(content);
+    m_previewCanvas->setFixedHeight(84);
+    auto *prevCanvasLayout = new QHBoxLayout(m_previewCanvas);
+    prevCanvasLayout->setContentsMargins(16, 12, 16, 12);
+    prevCanvasLayout->setSpacing(12);
+
+    m_previewPill = new QFrame(m_previewCanvas);
+    auto *pillLayout = new QHBoxLayout(m_previewPill);
+    pillLayout->setContentsMargins(8, 6, 8, 6);
+    pillLayout->setSpacing(6);
+
+    auto *gripLbl = new QLabel(QStringLiteral("⋮⋮"), m_previewPill);
+    gripLbl->setStyleSheet(QStringLiteral("color: rgba(160,160,175,180); font-size: 11px; background: transparent; border: none;"));
+    pillLayout->addWidget(gripLbl);
+
+    m_previewActiveBtn = new QLabel(QStringLiteral("✎"), m_previewPill);
+    m_previewActiveBtn->setAlignment(Qt::AlignCenter);
+    pillLayout->addWidget(m_previewActiveBtn);
+
+    const QStringList glyphs = {QStringLiteral("⌫"), QStringLiteral("❐"), QStringLiteral("▶"), QStringLiteral("+")};
+    for (const QString &g : glyphs) {
+        auto *lbl = new QLabel(g, m_previewPill);
+        lbl->setAlignment(Qt::AlignCenter);
+        pillLayout->addWidget(lbl);
+        m_previewIdleBtns.append(lbl);
+    }
+
+    prevCanvasLayout->addWidget(m_previewPill, 0, Qt::AlignVCenter);
+    prevCanvasLayout->addStretch(1);
+
+    m_previewBadge = new QLabel(tr("Live Preview — Click OK to apply"), m_previewCanvas);
+    prevCanvasLayout->addWidget(m_previewBadge, 0, Qt::AlignVCenter);
+
+    root->addWidget(m_previewCanvas);
+
+    // ===== Section 1: Appearance & Accent =====
+    root->addWidget(makePrefsSection(tr("Appearance & Studio Theme"), content));
+
+    auto *appearCard = new QFrame(content);
+    appearCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *appearForm = new QFormLayout(appearCard);
+    appearForm->setContentsMargins(16, 16, 16, 16);
+    appearForm->setSpacing(14);
+
+    // Theme mode segmented control
+    auto *themeRow = new QWidget(appearCard);
+    auto *themeLayout = new QHBoxLayout(themeRow);
+    themeLayout->setContentsMargins(0, 0, 0, 0);
+    themeLayout->setSpacing(6);
+    m_themeGroup = new QButtonGroup(this);
+    m_themeGroup->setExclusive(true);
+    const QStringList themeLabels = {tr("Obsidian Dark"), tr("Pure OLED Black"), tr("Studio Light")};
+    for (int i = 0; i < themeLabels.size(); ++i) {
+        auto *btn = new QPushButton(themeLabels[i], themeRow);
+        btn->setObjectName(QStringLiteral("mcanvasSegBtn"));
+        btn->setCheckable(true);
+        m_themeGroup->addButton(btn, i);
+        themeLayout->addWidget(btn, 1);
+    }
+    connect(m_themeGroup, &QButtonGroup::idClicked, this, [this](int) { updateLivePreviewCard(); });
+    appearForm->addRow(tr("Theme Mode"), themeRow);
+
+    // Accent color swatches + custom picker
+    auto *accentWrap = new QWidget(appearCard);
+    auto *accentLayout = new QHBoxLayout(accentWrap);
+    accentLayout->setContentsMargins(0, 0, 0, 0);
+    accentLayout->setSpacing(8);
+
+    const QList<QColor> swatches = {
+        QColor(QStringLiteral("#3B82F6")), // Ocean Blue
+        QColor(QStringLiteral("#8B5CF6")), // Violet
+        QColor(QStringLiteral("#F43F5E")), // Rose
+        QColor(QStringLiteral("#10B981")), // Emerald
+        QColor(QStringLiteral("#F59E0B")), // Amber
+        QColor(QStringLiteral("#06B6D4")), // Cyan
+        QColor(QStringLiteral("#EC4899")), // Pink
+        QColor(QStringLiteral("#A1A1AA")), // Mono Silver
+    };
+    for (const QColor &c : swatches) {
+        auto *sw = new QPushButton(accentWrap);
+        sw->setFixedSize(28, 28);
+        sw->setCursor(Qt::PointingHandCursor);
+        sw->setToolTip(c.name().toUpper());
+        sw->setProperty("swatchHex", c.name());
+        connect(sw, &QPushButton::clicked, this, [this, c]() {
+            m_accentColor = c;
+            updateAccentVisuals();
+            updateLivePreviewCard();
+        });
+        m_swatchButtons.append(sw);
+        accentLayout->addWidget(sw);
+    }
+
+    m_customAccentBtn = new QPushButton(tr("Custom…"), accentWrap);
+    m_customAccentBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(m_customAccentBtn, &QPushButton::clicked, this, [this]() {
+        const QColor chosen = QColorDialog::getColor(m_accentColor, this, tr("Choose mCanvas Accent Color"));
+        if (chosen.isValid()) {
+            m_accentColor = chosen;
+            updateAccentVisuals();
+            updateLivePreviewCard();
+        }
+    });
+    accentLayout->addWidget(m_customAccentBtn);
+
+    m_accentHexLabel = new QLabel(accentWrap);
+    m_accentHexLabel->setStyleSheet(QStringLiteral("color: #AEAEB2; font-family: monospace; font-size: 12px;"));
+    accentLayout->addWidget(m_accentHexLabel);
+    accentLayout->addStretch(1);
+    appearForm->addRow(tr("Accent Color"), accentWrap);
+
+    // Box Curve Radius (0 = sharp square, 24 = full capsule pill)
+    auto *radRow = new QHBoxLayout();
+    m_radiusSlider = new QSlider(Qt::Horizontal, appearCard);
+    m_radiusSlider->setRange(0, 24);
+    m_radiusValueLabel = new QLabel(appearCard);
+    m_radiusValueLabel->setFixedWidth(48);
+    connect(m_radiusSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_radiusValueLabel->setText(QStringLiteral("%1 px").arg(val));
+        updateLivePreviewCard();
+    });
+    radRow->addWidget(m_radiusSlider, 1);
+    radRow->addWidget(m_radiusValueLabel);
+    appearForm->addRow(tr("Box Curve Radius"), radRow);
+
+    // HUD Box Opacity
+    auto *opRow = new QHBoxLayout();
+    m_opacitySlider = new QSlider(Qt::Horizontal, appearCard);
+    m_opacitySlider->setRange(55, 100);
+    m_opacityValueLabel = new QLabel(appearCard);
+    m_opacityValueLabel->setFixedWidth(48);
+    connect(m_opacitySlider, &QSlider::valueChanged, this, [this](int val) {
+        m_opacityValueLabel->setText(QStringLiteral("%1%").arg(val));
+        updateLivePreviewCard();
+    });
+    opRow->addWidget(m_opacitySlider, 1);
+    opRow->addWidget(m_opacityValueLabel);
+    appearForm->addRow(tr("HUD Box Opacity"), opRow);
+
+    // HUD Button Size
+    m_btnSizeCombo = new QComboBox(appearCard);
+    m_btnSizeCombo->addItem(tr("Compact (32 px)"), 32);
+    m_btnSizeCombo->addItem(tr("Standard (36 px)"), 36);
+    m_btnSizeCombo->addItem(tr("Comfortable (40 px)"), 40);
+    m_btnSizeCombo->addItem(tr("Touch / Tablet (44 px)"), 44);
+    connect(m_btnSizeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        updateLivePreviewCard();
+    });
+    appearForm->addRow(tr("HUD Button Size"), m_btnSizeCombo);
+
+    root->addWidget(appearCard);
+
+    // ===== Section 2: Draggable HUD Boxes & Snapping =====
+    root->addWidget(makePrefsSection(tr("HUD Boxes & Snapping"), content));
+
+    auto *hudCard = new QFrame(content);
+    hudCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *hudLayout = new QVBoxLayout(hudCard);
+    hudLayout->setContentsMargins(16, 14, 16, 14);
+    hudLayout->setSpacing(10);
+
+    m_snapGuidesCheck = new QCheckBox(tr("Show drop-zone snap preview while dragging HUD boxes"), hudCard);
+    hudLayout->addWidget(m_snapGuidesCheck);
+
+    auto *resetRow = new QHBoxLayout();
+    auto *resetHint = new QLabel(
+        tr("Drag any HUD box (Menu, Tools, Sliders) by its grip to snap it to Top, Bottom, Left, or Right."),
+        hudCard);
+    resetHint->setWordWrap(true);
+    auto *resetHudBtn = new QPushButton(tr("Reset Box Positions"), hudCard);
+    resetHudBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(resetHudBtn, &QPushButton::clicked, this, []() {
+        MCanvasTheme::Notifier::instance()->notifyResetHudLayout();
+    });
+    resetRow->addWidget(resetHint, 1);
+    resetRow->addWidget(resetHudBtn);
+    hudLayout->addLayout(resetRow);
+
+    root->addWidget(hudCard);
+
+    // ===== Section 3: Animation & Auto-Save =====
+    root->addWidget(makePrefsSection(tr("Animation & Auto-Save"), content));
+
+    auto *animCard = new QFrame(content);
+    animCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *animForm = new QFormLayout(animCard);
+    animForm->setContentsMargins(16, 14, 16, 14);
+    animForm->setSpacing(12);
+
+    m_thumbModeCombo = new QComboBox(animCard);
+    m_thumbModeCombo->addItem(tr("No Thumbnails"), 0);
+    m_thumbModeCombo->addItem(tr("Small Thumbnails"), 1);
+    m_thumbModeCombo->addItem(tr("Medium Thumbnails"), 2);
+    m_thumbModeCombo->addItem(tr("Large Thumbnails"), 3);
+    animForm->addRow(tr("Timeline Frame Previews"), m_thumbModeCombo);
+
+    auto *asRow = new QHBoxLayout();
+    m_autoSaveCheck = new QCheckBox(tr("Enable Background Auto-Save"), animCard);
+    m_autoSaveIntervalCombo = new QComboBox(animCard);
+    m_autoSaveIntervalCombo->addItem(tr("Every 30 seconds"), 30);
+    m_autoSaveIntervalCombo->addItem(tr("Every 1 minute"), 60);
+    m_autoSaveIntervalCombo->addItem(tr("Every 2 minutes"), 120);
+    m_autoSaveIntervalCombo->addItem(tr("Every 5 minutes"), 300);
+    connect(m_autoSaveCheck, &QCheckBox::toggled, m_autoSaveIntervalCombo, &QComboBox::setEnabled);
+    asRow->addWidget(m_autoSaveCheck, 1);
+    asRow->addWidget(m_autoSaveIntervalCombo);
+    animForm->addRow(tr("Auto-Save"), asRow);
+
+    root->addWidget(animCard);
+    root->addStretch(1);
+
+    scroll->setWidget(content);
+    outer->addWidget(scroll);
+
+    loadFromConfig(initialStyle, initialAutoSaveEnabled, initialAutoSaveInterval, initialThumbMode);
+}
+
+void MCanvasPreferencesTab::loadFromConfig(const MCanvasTheme::StyleConfig &style,
+                                           bool autoSaveEnabled,
+                                           int autoSaveIntervalSec,
+                                           int timelineThumbMode)
+{
+    m_loading = true;
+    if (QAbstractButton *b = m_themeGroup->button(qBound(0, style.themeMode, 2))) {
+        b->setChecked(true);
+    }
+    m_accentColor = style.accentColor.isValid() ? style.accentColor : QColor(QStringLiteral("#3B82F6"));
+    updateAccentVisuals();
+
+    m_radiusSlider->setValue(qBound(0, style.boxRadius, 28));
+    m_radiusValueLabel->setText(QStringLiteral("%1 px").arg(m_radiusSlider->value()));
+
+    m_opacitySlider->setValue(qBound(55, style.hudOpacityPercent, 100));
+    m_opacityValueLabel->setText(QStringLiteral("%1%").arg(m_opacitySlider->value()));
+
+    int szIdx = m_btnSizeCombo->findData(style.hudButtonSize);
+    m_btnSizeCombo->setCurrentIndex(szIdx >= 0 ? szIdx : 1);
+
+    m_snapGuidesCheck->setChecked(style.showSnapGuides);
+
+    m_thumbModeCombo->setCurrentIndex(qBound(0, timelineThumbMode, 3));
+    m_autoSaveCheck->setChecked(autoSaveEnabled);
+    int asIdx = m_autoSaveIntervalCombo->findData(autoSaveIntervalSec);
+    m_autoSaveIntervalCombo->setCurrentIndex(asIdx >= 0 ? asIdx : 1);
+    m_autoSaveIntervalCombo->setEnabled(autoSaveEnabled);
+    m_loading = false;
+
+    updateLivePreviewCard();
+}
+
+MCanvasTheme::StyleConfig MCanvasPreferencesTab::currentStyleConfig() const
+{
+    MCanvasTheme::StyleConfig cfg;
+    cfg.themeMode = qMax(0, m_themeGroup->checkedId());
+    cfg.accentColor = m_accentColor.isValid() ? m_accentColor : QColor(QStringLiteral("#3B82F6"));
+    cfg.boxRadius = m_radiusSlider->value();
+    cfg.hudOpacityPercent = m_opacitySlider->value();
+    cfg.hudButtonSize = m_btnSizeCombo->currentData().toInt();
+    cfg.showSnapGuides = m_snapGuidesCheck->isChecked();
+    return cfg;
+}
+
+void MCanvasPreferencesTab::updateAccentVisuals()
+{
+    const QString activeHex = m_accentColor.name().toLower();
+    for (QPushButton *sw : m_swatchButtons) {
+        const QString hex = sw->property("swatchHex").toString().toLower();
+        const bool selected = (hex == activeHex);
+        sw->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: %1; border-radius: 14px; border: %2; min-width: 28px; min-height: 28px; padding: 0px; }")
+            .arg(hex, selected ? QStringLiteral("3px solid #FFFFFF") : QStringLiteral("1px solid rgba(255,255,255,60)")));
+    }
+    if (m_accentHexLabel) {
+        m_accentHexLabel->setText(m_accentColor.name().toUpper());
+    }
+}
+
+void MCanvasPreferencesTab::updateLivePreviewCard()
+{
+    if (m_loading || !m_previewCanvas || !m_previewPill) {
+        return;
+    }
+
+    const MCanvasTheme::StyleConfig cfg = currentStyleConfig();
+    const QColor accent = cfg.accentColor;
+    const QString accentHex = accent.name();
+    const QString accentRgb = QStringLiteral("%1, %2, %3").arg(accent.red()).arg(accent.green()).arg(accent.blue());
+    const int boxR = cfg.boxRadius;
+    const int cardR = qBound(0, qRound(boxR * 0.72), 20);
+    const int btnSz = qBound(30, cfg.hudButtonSize, 44);
+    const int pillR = qMin(boxR, (btnSz + 6) / 2);
+    const int btnR = qMin(btnSz / 2, qBound(0, qRound(boxR * 0.85), btnSz / 2));
+    const int alpha = qBound(140, qRound(cfg.hudOpacityPercent * 255.0 / 100.0), 255);
+
+    const bool isLight = (cfg.themeMode == MCanvasTheme::StudioLight);
+    const bool isOled = (cfg.themeMode == MCanvasTheme::OledBlack);
+
+    const QString canvasBg = isLight ? QStringLiteral("#E5E7EB") : (isOled ? QStringLiteral("#000000") : QStringLiteral("#111116"));
+    const QString pillBg = isLight
+                               ? QStringLiteral("rgba(255, 255, 255, %1)").arg(alpha)
+                               : (isOled ? QStringLiteral("rgba(10, 10, 14, %1)").arg(alpha)
+                                         : QStringLiteral("rgba(22, 22, 28, %1)").arg(alpha));
+    const QString pillBorder = isLight ? QStringLiteral("rgba(0, 0, 0, 28)") : QStringLiteral("rgba(255, 255, 255, 30)");
+    const QString idleFg = isLight ? QStringLiteral("#2C2C2E") : QStringLiteral("#E5E5EA");
+    const QString idleBg = isLight ? QStringLiteral("rgba(0, 0, 0, 10)") : QStringLiteral("rgba(255, 255, 255, 10)");
+
+    m_previewCanvas->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: %1; border: 1px solid %2; border-radius: %3px; }")
+        .arg(canvasBg, pillBorder).arg(cardR));
+
+    m_previewPill->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: %1; border: 1px solid %2; border-radius: %3px; }")
+        .arg(pillBg, pillBorder).arg(pillR));
+
+    if (m_previewActiveBtn) {
+        m_previewActiveBtn->setFixedSize(btnSz, btnSz);
+        m_previewActiveBtn->setStyleSheet(QStringLiteral(
+            "background-color: %1; color: #FFFFFF; border: none; border-radius: %2px; font-size: 15px; font-weight: 700;")
+            .arg(accentHex).arg(btnR));
+    }
+
+    for (QLabel *lbl : m_previewIdleBtns) {
+        lbl->setFixedSize(btnSz, btnSz);
+        lbl->setStyleSheet(QStringLiteral(
+            "background-color: %1; color: %2; border: none; border-radius: %3px; font-size: 14px;")
+            .arg(idleBg, idleFg).arg(btnR));
+    }
+
+    if (m_previewBadge) {
+        m_previewBadge->setStyleSheet(QStringLiteral(
+            "background-color: rgba(%1, 40); color: %2; border: 1px solid rgba(%1, 100); "
+            "border-radius: %3px; padding: 5px 10px; font-size: 11px; font-weight: 600;")
+            .arg(accentRgb, isLight ? accent.darker(125).name() : accent.lighter(135).name()).arg(qMin(14, cardR)));
+    }
+}
+
+void MCanvasPreferencesTab::save()
+{
+    const MCanvasTheme::StyleConfig cfg = currentStyleConfig();
+    MCanvasTheme::saveConfig(cfg);
+
+    KConfigGroup grp = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+    grp.writeEntry(QStringLiteral("AutoSaveEnabled"), m_autoSaveCheck->isChecked());
+    grp.writeEntry(QStringLiteral("AutoSaveIntervalSec"), m_autoSaveIntervalCombo->currentData().toInt());
+    grp.writeEntry(QStringLiteral("TimelineThumbMode"), m_thumbModeCombo->currentData().toInt());
+    grp.sync();
+
+    // Defer the single global stylesheet update until AFTER KisDlgPreferences closes
+    // so Qt does not re-polish ~1,500 hidden preference-dialog widgets!
+    QTimer::singleShot(0, qApp, [cfg]() {
+        MCanvasTheme::applyToWindow(nullptr, cfg);
+        MCanvasTheme::Notifier::instance()->notifyChanged();
+    });
+}
+
+void MCanvasPreferencesTab::revert()
+{
+    // Nothing to revert because global state is untouched until OK is clicked!
+}
+
+void MCanvasPreferencesTab::setDefault()
+{
+    loadFromConfig(MCanvasTheme::defaultConfig(), true, 60, 1);
+}

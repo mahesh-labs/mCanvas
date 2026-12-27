@@ -1,0 +1,77 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef MCANVAS_PREFERENCES_TAB_H
+#define MCANVAS_PREFERENCES_TAB_H
+
+#include "MCanvasTheme.h"
+
+#include <QColor>
+#include <QList>
+#include <QWidget>
+
+class QButtonGroup;
+class QCheckBox;
+class QComboBox;
+class QFrame;
+class QLabel;
+class QPushButton;
+class QSlider;
+
+/**
+ * Custom mCanvas Preferences page embedded in Settings (KisDlgPreferences).
+ * Uses an instant local Live HUD Preview card (zero lag while dragging sliders)
+ * and applies the global stylesheet cleanly in one pass on OK.
+ */
+class MCanvasPreferencesTab : public QWidget
+{
+    Q_OBJECT
+
+public:
+    explicit MCanvasPreferencesTab(QWidget *parent = nullptr);
+
+    void save();
+    void revert();
+    void setDefault();
+
+private:
+    void loadFromConfig(const MCanvasTheme::StyleConfig &style,
+                        bool autoSaveEnabled,
+                        int autoSaveIntervalSec,
+                        int timelineThumbMode);
+    void updateLivePreviewCard();
+    void updateAccentVisuals();
+    MCanvasTheme::StyleConfig currentStyleConfig() const;
+
+    QColor m_accentColor {QColor(QStringLiteral("#3B82F6"))};
+    bool m_loading {false};
+
+    // Instant local preview widgets (<0.1ms update, no global qApp repolish!)
+    QFrame *m_previewCanvas {nullptr};
+    QFrame *m_previewPill {nullptr};
+    QLabel *m_previewActiveBtn {nullptr};
+    QList<QLabel *> m_previewIdleBtns;
+    QLabel *m_previewBadge {nullptr};
+
+    // Controls
+    QButtonGroup *m_themeGroup {nullptr};
+    QList<QPushButton *> m_swatchButtons;
+    QPushButton *m_customAccentBtn {nullptr};
+    QLabel *m_accentHexLabel {nullptr};
+
+    QSlider *m_radiusSlider {nullptr};
+    QLabel *m_radiusValueLabel {nullptr};
+
+    QSlider *m_opacitySlider {nullptr};
+    QLabel *m_opacityValueLabel {nullptr};
+
+    QComboBox *m_btnSizeCombo {nullptr};
+    QCheckBox *m_snapGuidesCheck {nullptr};
+
+    QComboBox *m_thumbModeCombo {nullptr};
+    QCheckBox *m_autoSaveCheck {nullptr};
+    QComboBox *m_autoSaveIntervalCombo {nullptr};
+};
+
+#endif // MCANVAS_PREFERENCES_TAB_H

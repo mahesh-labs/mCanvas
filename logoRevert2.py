@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 
 # --- CONFIGURATION ---
-BASE_DIR = Path(r"D:\krita")
+BASE_DIR = Path(__file__).resolve().parent
 
 def restore_assets():
     print("Starting restoration process...")

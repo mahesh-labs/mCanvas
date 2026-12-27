@@ -1,0 +1,247 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef MCANVAS_OVERLAY_H
+#define MCANVAS_OVERLAY_H
+
+#include <QMap>
+#include <QObject>
+#include <QPoint>
+#include <QPointer>
+#include <QRect>
+#include <QStringList>
+
+class KisMainWindow;
+class MCanvasGalleryWidget;
+class MCanvasPopover;
+class MCanvasTouchSlider;
+class KoColor;
+class QAction;
+class QBoxLayout;
+class QComboBox;
+class QDialog;
+class QDockWidget;
+class QFrame;
+class QHBoxLayout;
+class QLabel;
+class QPushButton;
+class QTimer;
+class QToolButton;
+class QWidget;
+
+/**
+ * Coordinates the icon-only minimal & mobile-friendly mCanvas studio HUD:
+ *  - Unified Menu & Document HUD (Gallery, Studio Menu, Tools, Filters, Search,
+ *    Document & Auto-Save status, drag handle at end)
+ *  - Brush / Eraser / Dockers / Color HUD (drag handle at end)
+ *  - Brush Size / Eyedropper / Opacity / Undo-Redo HUD (drag handle at end)
+ *  - Continuous anywhere-along-border docking on Top, Bottom, Left, and Right edges
+ *    with automatic Horizontal (Top/Bottom) <-> Vertical (Left/Right) orientation
+ *  - Automatic Animation Timeline avoidance (bottom-docked HUDs lift above timeline)
+ *  - Live Custom Theme sync (Accent Color, Box Curve Radius, Opacity, Button Size)
+ */
+class MCanvasOverlay : public QObject
+{
+    Q_OBJECT
+
+public:
+    enum class HudDockEdge {
+        Top = 0,
+        Bottom = 1,
+        Left = 2,
+        Right = 3
+    };
+
+    struct HudDockState {
+        HudDockEdge edge {HudDockEdge::Top};
+        double ratio {0.0}; // 0.0..1.0 continuous position anywhere along that border
+    };
+
+    enum class HudBoxId {
+        None = -1,
+        MenuBox = 0,
+        ToolsBox = 1,
+        SlidersBox = 2
+    };
+
+    explicit MCanvasOverlay(KisMainWindow *mainWindow);
+    ~MCanvasOverlay() override;
+
+    bool isMinimalMode() const { return m_minimalMode; }
+    void setMinimalMode(bool enabled);
+
+    bool isPureCanvasMode() const { return m_pureCanvasMode; }
+    void setPureCanvasMode(bool enabled);
+
+    MCanvasGalleryWidget *galleryWidget() const { return m_galleryWidget; }
+
+    void syncChromeState();
+    void updateGeometry();
+
+Q_SIGNALS:
+    void sigMinimalModeChanged(bool minimalEnabled);
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private Q_SLOTS:
+    void onActiveViewChanged();
+    void onActiveToolChanged();
+    void onForegroundColorChanged(const KoColor &color);
+    void onOpacityChanged(qreal opacity);
+    void syncBrushAndUndoState();
+    void togglePopoverDocker(const QStringList &candidateDockerIds,
+                             const QString &title,
+                             QWidget *anchorWidget,
+                             Qt::Alignment align,
+                             const QSize &preferredSize);
+    void openSpecificDocker(QDockWidget *dock);
+    void togglePinDocker(const QString &dockerId);
+    void setAutoSaveConfig(bool enabled, int intervalSec);
+    void setThemeMode(int themeMode);
+    void reloadCustomStyleSettings();
+    void resetHudBoxPositions();
+    void performAutoSave(bool forceNow = false);
+    void closePopover();
+    void closeTimelineDrawer();
+
+private:
+    void buildTopPills();
+    void rebuildRightPillDockers();
+    void buildEdgeRail();
+    void buildBottomContextPill();
+    void buildTimelineDrawer();
+    void buildPureCanvasRestorePill();
+
+    // Continuous anywhere-along-border docking helpers
+    static bool isHorizontalEdge(HudDockEdge edge);
+    QFrame *boxWidget(HudBoxId id) const;
+    HudDockState boxDockState(HudBoxId id) const;
+    void setBoxDockState(HudBoxId id, const HudDockState &state, bool persist = true);
+    void applyBoxOrientation(HudBoxId id, bool horizontal);
+    HudDockState nearestBorderStateForPoint(const QPoint &pt, const QSize &boxSize) const;
+    QRect rectForBorderState(const QSize &boxSize, const HudDockState &state) const;
+    QRect previewRectForState(HudBoxId id, const HudDockState &state) const;
+    Qt::Alignment popoverAlignForBox(HudBoxId id) const;
+    int effectiveBottomEdgeY() const;
+
+    void applyPerformanceDefaultsOnce();
+    void performColorDropAt(const QPoint &globalPos);
+    void applyFramelessWindow(bool frameless);
+    void decorateDialog(QDialog *dlg);
+    Qt::Edges resizeEdgesAt(const QPoint &localPos) const;
+    Qt::Edges resizeEdgesForWidget(QWidget *w, const QPoint &localPos) const;
+    void openTimelineInBottomDrawer(QDockWidget *timelineDock);
+    void updateTimelineActiveLayerLabel();
+    void hideLegacyDesktopChrome();
+    void restoreClassicDesktopChrome();
+    void updateColorSwatch();
+    void updateDocumentPill();
+    void updateBottomContextPill();
+    QIcon iconForDocker(const QString &dockerId, const QString &title, QString *fallbackGlyph) const;
+    QAction *findAction(const QString &name) const;
+    QDockWidget *findDocker(const QStringList &candidateIds) const;
+    bool isCanvasVisible() const;
+
+    KisMainWindow *m_mainWindow {nullptr};
+    MCanvasGalleryWidget *m_galleryWidget {nullptr};
+    MCanvasPopover *m_popover {nullptr};
+
+    // Draggable / Snappable HUD Boxes (each with drag grip at the END!)
+    QFrame *m_leftPill {nullptr};         // Unified Menu + Document/AutoSave HUD
+    QBoxLayout *m_leftLayout {nullptr};
+    QLabel *m_leftGrip {nullptr};
+    QFrame *m_docDivider {nullptr};
+    QWidget *m_docStatusWrap {nullptr};
+    QBoxLayout *m_docStatusLayout {nullptr};
+    QLabel *m_autoSaveDot {nullptr};
+    QPushButton *m_docPillBtn {nullptr};
+
+    QFrame *m_rightPill {nullptr};        // ToolsBox (Brush, Eraser, Dockers, Color)
+    QBoxLayout *m_rightLayout {nullptr};
+    QBoxLayout *m_rightPinnedLayout {nullptr};
+    QLabel *m_rightGrip {nullptr};
+
+    QFrame *m_edgeRail {nullptr};         // SlidersBox (Size, Eyedropper, Opacity, Undo/Redo)
+    QBoxLayout *m_railLayout {nullptr};
+    QLabel *m_railGrip {nullptr};
+
+    // Fixed window controls pill (with subtle window-move grip) & border dock preview
+    QFrame *m_winControlsPill {nullptr};
+    QLabel *m_winMoveGrip {nullptr};
+    QFrame *m_snapPreview {nullptr};
+
+    // Continuous border dock state per box
+    HudDockState m_menuBoxState {HudDockEdge::Top, 0.0};
+    HudDockState m_toolsBoxState {HudDockEdge::Top, 1.0};
+    HudDockState m_slidersBoxState {HudDockEdge::Left, 0.5};
+
+    // Active drag state for HUD boxes
+    HudBoxId m_dragBoxId {HudBoxId::None};
+    bool m_boxDragging {false};
+    QPoint m_dragStartGlobalPos;
+    QPoint m_dragBoxStartPos;
+    HudDockState m_pendingDockState {HudDockEdge::Top, 0.0};
+    bool m_showSnapGuides {true};
+
+    // MenuBox icon buttons
+    QToolButton *m_galleryBtn {nullptr};
+    QToolButton *m_actionsBtn {nullptr};
+    QToolButton *m_filtersBtn {nullptr};
+    QToolButton *m_toolsBtn {nullptr};
+    QToolButton *m_searchBtn {nullptr};
+
+    // ToolsBox icon buttons + dynamic user-pinned docker buttons
+    QToolButton *m_brushBtn {nullptr};
+    QToolButton *m_eraserBtn {nullptr};
+    QToolButton *m_toolOptsBtn {nullptr};
+    QToolButton *m_addDockerBtn {nullptr};
+    QToolButton *m_colorBtn {nullptr};
+    QStringList m_pinnedDockerIds;
+    QMap<QString, QToolButton *> m_pinnedDockerButtons;
+
+    // SlidersBox controls
+    MCanvasTouchSlider *m_sizeSlider {nullptr};
+    MCanvasTouchSlider *m_opacitySlider {nullptr};
+    QToolButton *m_eyedropperBtn {nullptr};
+    QToolButton *m_undoBtn {nullptr};
+    QToolButton *m_redoBtn {nullptr};
+
+    // Contextual bottom icon pill & pure-canvas restore pill
+    QFrame *m_bottomPill {nullptr};
+    QToolButton *m_restoreHudBtn {nullptr};
+
+    // Dedicated Bottom Animation Timeline Drawer (active layer row only)
+    QFrame *m_timelineDrawer {nullptr};
+    QHBoxLayout *m_timelineHeaderLayout {nullptr};
+    QHBoxLayout *m_timelineBodyLayout {nullptr};
+    QLabel *m_timelineLayerBadge {nullptr};
+    QComboBox *m_timelineThumbCombo {nullptr};
+    int m_timelineThumbMode {0}; // 0=No, 1=Small, 2=Medium, 3=Large
+    QPointer<QDockWidget> m_hostedTimelineDock;
+    QPointer<QWidget> m_hostedTimelineTitleBar;
+    QPointer<QWidget> m_hostedTimelineView;
+
+    // ColorDrop drag-to-fill state
+    QLabel *m_colorDropBubble {nullptr};
+    bool m_colorPressActive {false};
+    bool m_colorDragging {false};
+    QPoint m_colorPressGlobalPos;
+
+    // Auto-Save & Theme state
+    QTimer *m_autoSaveTimer {nullptr};
+    bool m_autoSaveEnabled {true};
+    int m_autoSaveIntervalSec {60};
+    int m_themeMode {0};
+    QString m_lastAutoSaveText;
+
+    bool m_minimalMode {true};
+    bool m_pureCanvasMode {false};
+    bool m_edgeRailOnRight {false};
+    bool m_syncingSliders {false};
+    bool m_destroying {false};
+    QString m_lastToolBeforeEyedropper {QStringLiteral("KritaShape/KisToolBrush")};
+};
+
+#endif // MCANVAS_OVERLAY_H

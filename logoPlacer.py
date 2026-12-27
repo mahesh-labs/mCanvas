@@ -6,8 +6,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 # --- CONFIGURATION ---
-SOURCE_SVG = r"D:\krita\mCanvas.svg" 
-BASE_DIR = Path(r"D:\krita")
+BASE_DIR = Path(__file__).resolve().parent
+SOURCE_SVG = BASE_DIR / "mCanvas.svg"
 
 def get_dimensions(filename):
     """Extracts width and height from filenames like 'logo_150x150.png'."""

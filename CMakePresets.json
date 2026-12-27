@@ -1,0 +1,84 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "mcanvas-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "BUILD_WITH_QT6": "ON",
+        "ALLOW_UNSTABLE": "QT6",
+        "BRANDING": "default",
+        "BUILD_TESTING": "OFF",
+        "KRITA_DEVS": "OFF"
+      }
+    },
+    {
+      "name": "linux-qt6-dev",
+      "displayName": "Linux Qt6 (Fast Dev Incremental)",
+      "inherits": "mcanvas-base",
+      "binaryDir": "${sourceDir}/../b_krita",
+      "installDir": "${sourceDir}/../_install_app",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "linux-qt6-release",
+      "displayName": "Linux Qt6 (Optimized -O3 + LTO Release)",
+      "inherits": "mcanvas-base",
+      "binaryDir": "${sourceDir}/../b_krita_release",
+      "installDir": "${sourceDir}/../_install_release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "windows-qt6-release",
+      "displayName": "Windows Qt6 (MSVC/Ninja Release)",
+      "inherits": "mcanvas-base",
+      "binaryDir": "${sourceDir}/../b_krita_win",
+      "installDir": "${sourceDir}/../_install_win",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "/O2 /DNDEBUG"
+      }
+    },
+    {
+      "name": "macos-qt6-release",
+      "displayName": "macOS Qt6 (Apple Silicon / Universal Release)",
+      "inherits": "mcanvas-base",
+      "binaryDir": "${sourceDir}/../b_krita_macos",
+      "installDir": "${sourceDir}/../_install_macos",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0"
+      }
+    },
+    {
+      "name": "android-arm64-qt6",
+      "displayName": "Android ARM64-v8a Qt6 (OpenGL ES 3)",
+      "inherits": "mcanvas-base",
+      "binaryDir": "${sourceDir}/../b_krita_android_arm64",
+      "installDir": "${sourceDir}/../_install_android_arm64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-26",
+        "HIDE_SAFE_ASSERTS": "ON"
+      }
+    }
+  ]
+}

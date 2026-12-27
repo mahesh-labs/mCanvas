@@ -5,25 +5,25 @@ from PIL import Image
 
 # --- CONFIGURATION ---
 # Export your logo as a high-res PNG (e.g., 1024x1024) for perfect scaling
-MASTER_PNG = r"D:\krita\mCanvas.png" 
-BASE_DIR = Path(r"D:\krita")
+BASE_DIR = Path(__file__).resolve().parent
+MASTER_PNG = BASE_DIR / "mCanvas.png"
 
-# The exact directories from your PowerShell output
+# Target directories relative to BASE_DIR
 TARGET_DIRECTORIES = [
-    r"b_krita\krita",
-    r"krita\krita\pics\branding\Beta",
-    r"krita\krita\pics\branding\default",
-    r"krita\krita\pics\branding\Next",
-    r"krita\krita\pics\branding\Plus",
-    r"krita\krita\pics\branding",
-    r"krita\libs\flake\tests\data",
-    r"packaging\windows\msix\pkg\Assets", # Note: adjusted to be relative to BASE_DIR if needed, check your paths
-    r"krita\packaging\windows\msix\pkg\Assets",
-    r"_install\doc\global\template\images",
-    r"_install\mkspecs\common\winrt_winphone\assets",
-    r"_install\Strawberry\perl\vendor\lib\Mojolicious\resources\public\mojo",
-    r"_install_app\installer",
-    r"_install_app\krita-msix\pkg\Assets"
+    "b_krita/krita",
+    "krita/krita/pics/branding/Beta",
+    "krita/krita/pics/branding/default",
+    "krita/krita/pics/branding/Next",
+    "krita/krita/pics/branding/Plus",
+    "krita/krita/pics/branding",
+    "krita/libs/flake/tests/data",
+    "packaging/windows/msix/pkg/Assets",
+    "krita/packaging/windows/msix/pkg/Assets",
+    "_install/doc/global/template/images",
+    "_install/mkspecs/common/winrt_winphone/assets",
+    "_install/Strawberry/perl/vendor/lib/Mojolicious/resources/public/mojo",
+    "_install_app/installer",
+    "_install_app/krita-msix/pkg/Assets"
 ]
 
 def is_target_file(filename):

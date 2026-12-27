@@ -1,8 +1,10 @@
 import os
 import shutil
+from pathlib import Path
 
-src_png = r'd:\Others\Krita\mCanvas.png'
-branding_dir = r'd:\Others\Krita\krita\krita\pics\branding'
+BASE_DIR = Path(__file__).resolve().parent
+src_png = BASE_DIR / "mCanvas.png"
+branding_dir = BASE_DIR / "krita" / "krita" / "pics" / "branding"
 
 for root, dirs, files in os.walk(branding_dir):
     for file in files:
