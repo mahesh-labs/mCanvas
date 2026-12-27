@@ -248,6 +248,7 @@ jobs:
             krita-deps-management/latest/krita-deps.yml -p -o branch-corrected-deps.yml -d transition.now/qt6
           python3 -u krita-deps-management/tools/generate-deps-file.py \
             -s branch-corrected-deps.yml -o .kde-ci.yml
+          sed -i '/^PostInstallScripts:/,+1d' .kde-ci.yml
           python3 -u krita-deps-management/ci-utilities/run-ci-build.py \
             --project krita \
             --branch main \
@@ -259,7 +260,7 @@ jobs:
         working-directory: krita
         run: |
           . venv/bin/activate
-          unset VIRTUAL_ENV
+          unset VIRTUAL_ENV LD_LIBRARY_PATH
           python3 -u build-tools/ci-scripts/build-appimage.py
           mkdir -p "${{ github.workspace }}/_release_out"
           REL_TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
