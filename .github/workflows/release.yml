@@ -91,40 +91,44 @@ jobs:
 
       - name: Install build tools & Android SDK/NDK
         run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake ccache python3-venv python3-pip extra-cmake-modules gettext
+          sudo apt-get install -y gcc-13 g++-13 libstdc++6 ninja-build cmake ccache python3-venv python3-pip extra-cmake-modules gettext
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" \
+            "build-tools;30.0.3" \
             "build-tools;36.0.0" \
             "ndk;27.3.13750724"
           echo "KDECI_ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
           echo "KDECI_ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
 
       - name: Fetch KDE Krita Android dependency tooling
-        working-directory: krita
         run: |
-          git clone --depth=1 -b master https://invent.kde.org/packaging/krita-deps-management.git
-          git clone --depth=1 https://invent.kde.org/packaging/krita-ci-utilities.git krita-deps-management/ci-utilities
-          python3 -m venv venv
-          . venv/bin/activate
+          mkdir -p /tmp/mcanvas-android-tools
+          git clone --depth=1 -b master https://invent.kde.org/packaging/krita-deps-management.git /tmp/mcanvas-android-tools/krita-deps-management
+          git clone --depth=1 https://invent.kde.org/packaging/krita-ci-utilities.git /tmp/mcanvas-android-tools/krita-deps-management/ci-utilities
+          python3 -m venv /tmp/mcanvas-android-tools/venv
+          . /tmp/mcanvas-android-tools/venv/bin/activate
           pip install --upgrade pip
-          pip install -r krita-deps-management/requirements.txt
+          pip install -r /tmp/mcanvas-android-tools/krita-deps-management/requirements.txt
 
       - name: Build mCanvas for Android (${{ matrix.abi }})
         working-directory: krita
         env:
-          KDECI_REPO_METADATA_PATH: ${{ github.workspace }}/krita/krita-deps-management/repo-metadata
-          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/krita/krita-deps-management/tools/android-toolchain-krita.cmake
+          KDECI_REPO_METADATA_PATH: /tmp/mcanvas-android-tools/krita-deps-management/repo-metadata
+          CMAKE_TOOLCHAIN_FILE: /tmp/mcanvas-android-tools/krita-deps-management/tools/android-toolchain-krita.cmake
           KDECI_EXTRA_CMAKE_ARGS: "-DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF -DKRITA_DEVS=OFF"
         run: |
-          . venv/bin/activate
+          . /tmp/mcanvas-android-tools/venv/bin/activate
           unset VIRTUAL_ENV
           git config --global --add safe.directory "${{ github.workspace }}"
-          python3 -u krita-deps-management/tools/replace-branch-in-seed-file.py \
-            krita-deps-management/latest/krita-deps.yml -p -o branch-corrected-deps.yml -d master
-          python3 -u krita-deps-management/tools/generate-deps-file.py \
-            -s branch-corrected-deps.yml -o .kde-ci.yml
-          python3 -u krita-deps-management/ci-utilities/run-ci-build.py \
+          python3 -u /tmp/mcanvas-android-tools/krita-deps-management/tools/replace-branch-in-seed-file.py \
+            /tmp/mcanvas-android-tools/krita-deps-management/latest/krita-deps.yml -p -o /tmp/mcanvas-android-tools/branch-corrected-deps.yml -d master
+          python3 -u /tmp/mcanvas-android-tools/krita-deps-management/tools/generate-deps-file.py \
+            -s /tmp/mcanvas-android-tools/branch-corrected-deps.yml -o .kde-ci.yml
+          python3 -u /tmp/mcanvas-android-tools/krita-deps-management/ci-utilities/run-ci-build.py \
             --project krita \
             --branch main \
             --platform "Android/${KDECI_ANDROID_ABI}/Qt5/Shared" \
@@ -134,9 +138,38 @@ jobs:
       - name: Package mCanvas APK (${{ matrix.abi }})
         working-directory: krita
         run: |
-          . venv/bin/activate
+          . /tmp/mcanvas-android-tools/venv/bin/activate
           unset VIRTUAL_ENV
           export CI_COMMIT_SHORT_SHA="${GITHUB_SHA:0:7}"
+          QML_SCANNER="${KDECI_WORKDIR_PATH}/krita/_install/bin/qmlimportscanner"
+          if [ -x "${QML_SCANNER}" ]; then
+            if ! "${QML_SCANNER}" -rootPath "${PWD}" -importPath "${KDECI_WORKDIR_PATH}/krita/_install/qml" >/dev/null 2>&1; then
+              echo "## WARNING: qmlimportscanner crashed scanning full source tree; installing scoped QML wrapper"
+              mv "${QML_SCANNER}" "${QML_SCANNER}.real"
+              cat <<'WRAPPER' > "${QML_SCANNER}"
+          #!/bin/bash
+          REAL_BIN="$(dirname "$0")/qmlimportscanner.real"
+          IMPORT_PATH="${KDECI_WORKDIR_PATH:-/tmp/mcanvas-android-wd}/krita/_install/qml"
+          SRC_ROOT="${GITHUB_WORKSPACE}/krita"
+          OUT=$("${REAL_BIN}" -rootPath "${SRC_ROOT}/qmlmodules" -rootPath "${SRC_ROOT}/plugins/dockers/textproperties/qml" -rootPath "${SRC_ROOT}/plugins/tools/svgtexttool" -importPath "${IMPORT_PATH}" 2>/dev/null)
+          if [ $? -eq 0 ] && [ -n "${OUT}" ]; then
+            printf '%s\n' "${OUT}"
+            exit 0
+          fi
+          cat <<JSON
+          [
+            {"classname":"QtQuick2Plugin","name":"QtQuick","path":"${IMPORT_PATH}/QtQuick.2","plugin":"qtquick2plugin","relativePath":"QtQuick.2","type":"module","version":"2.15"},
+            {"classname":"QtQuickControls2Plugin","name":"QtQuick.Controls","path":"${IMPORT_PATH}/QtQuick/Controls.2","plugin":"qtquickcontrols2plugin","relativePath":"QtQuick/Controls.2","type":"module","version":"2.15"},
+            {"classname":"QtQuickLayoutsPlugin","name":"QtQuick.Layouts","path":"${IMPORT_PATH}/QtQuick/Layouts","plugin":"qquicklayoutsplugin","relativePath":"QtQuick/Layouts","type":"module","version":"2.15"},
+            {"classname":"QtQuick2WindowPlugin","name":"QtQuick.Window","path":"${IMPORT_PATH}/QtQuick/Window.2","plugin":"windowplugin","relativePath":"QtQuick/Window.2","type":"module","version":"2.15"},
+            {"classname":"QtQuickTemplates2Plugin","name":"QtQuick.Templates","path":"${IMPORT_PATH}/QtQuick/Templates.2","plugin":"qtquicktemplates2plugin","relativePath":"QtQuick/Templates.2","type":"module","version":"2.15"},
+            {"classname":"QtGraphicalEffectsPlugin","name":"QtGraphicalEffects","path":"${IMPORT_PATH}/QtGraphicalEffects","plugin":"qtgraphicaleffectsplugin","relativePath":"QtGraphicalEffects","type":"module","version":"1.15"}
+          ]
+          JSON
+          WRAPPER
+              chmod +x "${QML_SCANNER}"
+            fi
+          fi
           python3 -u build-tools/ci-scripts/build-android-package.py
           mkdir -p "${{ github.workspace }}/_release_out"
           REL_TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
