@@ -27,6 +27,7 @@ class QFrame;
 class QHBoxLayout;
 class QLabel;
 class QPushButton;
+class QScrollArea;
 class QTimer;
 class QToolButton;
 class QWidget;
@@ -140,6 +141,7 @@ private:
     void updateColorSwatch();
     void updateDocumentPill();
     void updateBottomContextPill();
+    void updatePinnedScrollBounds(bool horizontal);
     QIcon iconForDocker(const QString &dockerId, const QString &title, QString *fallbackGlyph) const;
     QAction *findAction(const QString &name) const;
     QDockWidget *findDocker(const QStringList &candidateIds) const;
@@ -161,6 +163,9 @@ private:
 
     QFrame *m_rightPill {nullptr};        // ToolsBox (Brush, Eraser, Dockers, Color)
     QBoxLayout *m_rightLayout {nullptr};
+    QFrame *m_pinnedDivider {nullptr};
+    QScrollArea *m_rightPinnedScroll {nullptr};
+    QWidget *m_rightPinnedInner {nullptr};
     QBoxLayout *m_rightPinnedLayout {nullptr};
     QLabel *m_rightGrip {nullptr};
 

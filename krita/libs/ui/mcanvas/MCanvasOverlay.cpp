@@ -396,11 +396,13 @@ void MCanvasOverlay::buildTopPills()
     addSoftShadow(m_leftPill);
     m_leftLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_leftPill);
     m_leftLayout->setContentsMargins(6, 4, 6, 4);
-    m_leftLayout->setSpacing(2);
+    m_leftLayout->setSpacing(4);
+    m_leftLayout->setSizeConstraint(QLayout::SetFixedSize);
 
     m_leftGrip = new QLabel(QStringLiteral("⋮⋮"), m_leftPill);
-    m_leftGrip->setStyleSheet(QStringLiteral("color: rgba(255,255,255,90); font-size: 11px; padding: 0 3px; background: transparent; border: none;"));
+    m_leftGrip->setStyleSheet(QStringLiteral("color: rgba(255,255,255,90); font-size: 11px; padding: 0px; background: transparent; border: none;"));
     m_leftGrip->setAlignment(Qt::AlignCenter);
+    m_leftGrip->setFixedSize(16, 24);
     m_leftGrip->setCursor(Qt::OpenHandCursor);
     m_leftGrip->setToolTip(tr("Drag to move & snap Menu Box"));
     m_leftGrip->installEventFilter(this);
@@ -569,12 +571,14 @@ void MCanvasOverlay::buildTopPills()
     m_rightPill->installEventFilter(this);
     addSoftShadow(m_rightPill);
     m_rightLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_rightPill);
-    m_rightLayout->setContentsMargins(6, 4, 8, 4);
-    m_rightLayout->setSpacing(2);
+    m_rightLayout->setContentsMargins(6, 4, 6, 4);
+    m_rightLayout->setSpacing(4);
+    m_rightLayout->setSizeConstraint(QLayout::SetFixedSize);
 
     m_rightGrip = new QLabel(QStringLiteral("⋮⋮"), m_rightPill);
-    m_rightGrip->setStyleSheet(QStringLiteral("color: rgba(255,255,255,90); font-size: 11px; padding: 0 3px; background: transparent; border: none;"));
+    m_rightGrip->setStyleSheet(QStringLiteral("color: rgba(255,255,255,90); font-size: 11px; padding: 0px; background: transparent; border: none;"));
     m_rightGrip->setAlignment(Qt::AlignCenter);
+    m_rightGrip->setFixedSize(16, 24);
     m_rightGrip->setCursor(Qt::OpenHandCursor);
     m_rightGrip->setToolTip(tr("Drag to move & snap Brush/Dockers Box"));
     m_rightGrip->installEventFilter(this);
@@ -612,12 +616,28 @@ void MCanvasOverlay::buildTopPills()
         togglePopoverDocker({QStringLiteral("sharedtooldocker")}, tr("Tool Options"), m_rightPill, popoverAlignForBox(HudBoxId::ToolsBox), QSize(340, 440));
     });
 
-    // Dynamic slot for user-added/removed dockers (flips H/V automatically with box!)
-    auto *pinnedContainer = new QWidget(m_rightPill);
-    pinnedContainer->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
-    m_rightPinnedLayout = new QBoxLayout(QBoxLayout::LeftToRight, pinnedContainer);
+    // Subtle hairline separator between core tools and user-pinned dockers
+    m_pinnedDivider = new QFrame(m_rightPill);
+    m_pinnedDivider->setStyleSheet(QStringLiteral("background-color: rgba(255, 255, 255, 28); border: none;"));
+    m_pinnedDivider->setFixedSize(1, 20);
+
+    // Dynamic slot for user-added/removed dockers (flips H/V and caps + scrolls cleanly!)
+    m_rightPinnedScroll = new QScrollArea(m_rightPill);
+    m_rightPinnedScroll->setFrameShape(QFrame::NoFrame);
+    m_rightPinnedScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_rightPinnedScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_rightPinnedScroll->setWidgetResizable(false);
+    m_rightPinnedScroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }"));
+    m_rightPinnedScroll->viewport()->setAutoFillBackground(false);
+    m_rightPinnedScroll->viewport()->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+
+    m_rightPinnedInner = new QWidget(m_rightPinnedScroll);
+    m_rightPinnedInner->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+    m_rightPinnedLayout = new QBoxLayout(QBoxLayout::LeftToRight, m_rightPinnedInner);
     m_rightPinnedLayout->setContentsMargins(0, 0, 0, 0);
-    m_rightPinnedLayout->setSpacing(2);
+    m_rightPinnedLayout->setSpacing(4);
+    m_rightPinnedLayout->setAlignment(Qt::AlignCenter);
+    m_rightPinnedScroll->setWidget(m_rightPinnedInner);
 
     // "+" button right in the tools pill to Add / Remove dockers
     m_addDockerBtn = makeIconBtn(QStringLiteral("list-add"), QStringLiteral("+"),
@@ -650,9 +670,9 @@ void MCanvasOverlay::buildTopPills()
     m_rightLayout->addWidget(m_brushBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_eraserBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_toolOptsBtn, 0, Qt::AlignCenter);
-    m_rightLayout->addWidget(pinnedContainer, 0, Qt::AlignCenter);
+    m_rightLayout->addWidget(m_pinnedDivider, 0, Qt::AlignCenter);
+    m_rightLayout->addWidget(m_rightPinnedScroll, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_addDockerBtn, 0, Qt::AlignCenter);
-    m_rightLayout->addSpacing(2);
     m_rightLayout->addWidget(m_colorBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_rightGrip, 0, Qt::AlignCenter); // Drag handle at END!
 
@@ -747,16 +767,74 @@ QIcon MCanvasOverlay::iconForDocker(const QString &dockerId, const QString &titl
     return QIcon();
 }
 
+void MCanvasOverlay::updatePinnedScrollBounds(bool horizontal)
+{
+    if (!m_rightPinnedScroll || !m_rightPinnedInner || !m_rightPinnedLayout) {
+        return;
+    }
+
+    const int count = m_pinnedDockerButtons.size();
+    const bool hasPinned = (count > 0);
+    if (m_pinnedDivider) {
+        m_pinnedDivider->setVisible(hasPinned);
+        m_pinnedDivider->setFixedSize(horizontal ? 1 : 20, horizontal ? 20 : 1);
+    }
+    m_rightPinnedScroll->setVisible(hasPinned);
+    if (!hasPinned) {
+        m_rightPinnedScroll->setFixedSize(0, 0);
+        m_rightPinnedInner->setFixedSize(0, 0);
+        return;
+    }
+
+    const int btnSz = qBound(30, MCanvasTheme::loadConfig().hudButtonSize, 46);
+    const int sp = 4;
+    const int naturalLen = count * btnSz + qMax(0, count - 1) * sp;
+
+    // Reserve enough room for the fixed core icons (Brush, Eraser, ToolOpts, Divider, +, Color, Grip) + margins
+    const int fixedCoreLen = 4 * btnSz + 32 + 16 + 1 + 8 * sp + 16;
+    int maxEdgeAvail = 480;
+    if (m_mainWindow) {
+        if (horizontal) {
+            const int winCtrlReserve = (m_toolsBoxState.edge == HudDockEdge::Top && m_winControlsPill)
+                                           ? (m_winControlsPill->width() + 24)
+                                           : 0;
+            maxEdgeAvail = qMax(btnSz, m_mainWindow->width() - 48 - winCtrlReserve - fixedCoreLen);
+        } else {
+            const int topReserve = (m_toolsBoxState.edge == HudDockEdge::Right && m_winControlsPill)
+                                       ? (m_winControlsPill->height() + 20)
+                                       : 12;
+            const int bottomY = effectiveBottomEdgeY();
+            maxEdgeAvail = qMax(btnSz, (bottomY - topReserve) - 24 - fixedCoreLen);
+        }
+    }
+
+    const int visibleLen = qMin(naturalLen, qMax(btnSz, maxEdgeAvail));
+
+    m_rightPinnedLayout->setDirection(horizontal ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
+    m_rightPinnedLayout->setSpacing(sp);
+
+    if (horizontal) {
+        m_rightPinnedInner->setFixedSize(naturalLen, btnSz);
+        m_rightPinnedScroll->setFixedSize(visibleLen, btnSz);
+    } else {
+        m_rightPinnedInner->setFixedSize(btnSz, naturalLen);
+        m_rightPinnedScroll->setFixedSize(btnSz, visibleLen);
+    }
+    m_rightPinnedLayout->activate();
+}
+
 void MCanvasOverlay::rebuildRightPillDockers()
 {
-    if (!m_rightPinnedLayout) {
+    if (!m_rightPinnedLayout || !m_rightPinnedInner) {
         return;
     }
 
     m_pinnedDockerButtons.clear();
     while (QLayoutItem *item = m_rightPinnedLayout->takeAt(0)) {
-        if (item->widget()) {
-            item->widget()->deleteLater();
+        if (QWidget *w = item->widget()) {
+            w->hide();
+            w->setParent(nullptr);
+            w->deleteLater();
         }
         delete item;
     }
@@ -770,8 +848,10 @@ void MCanvasOverlay::rebuildRightPillDockers()
         QString glyph;
         const QIcon ic = iconForDocker(dockId, title, &glyph);
 
-        auto *btn = new QToolButton(m_rightPill);
+        auto *btn = new QToolButton(m_rightPinnedInner);
         btn->setObjectName(QStringLiteral("mcanvasIconBtn"));
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         btn->setToolTip(title + tr(" (right-click to remove)"));
         btn->setCheckable(true);
         if (!ic.isNull()) {
@@ -783,11 +863,11 @@ void MCanvasOverlay::rebuildRightPillDockers()
             btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
         }
 
-        // Right-click any pinned docker icon in the top-right pill to remove it quickly
+        // Right-click any pinned docker icon in the tools pill to remove it quickly
         btn->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(btn, &QToolButton::customContextMenuRequested, this, [this, btn, dockId, title](const QPoint &pt) {
             QMenu menu(m_mainWindow);
-            QAction *rem = menu.addAction(tr("Remove \"%1\" from Top Bar").arg(title));
+            QAction *rem = menu.addAction(tr("Remove \"%1\" from Bar").arg(title));
             if (menu.exec(btn->mapToGlobal(pt)) == rem) {
                 togglePinDocker(dockId);
             }
@@ -799,10 +879,18 @@ void MCanvasOverlay::rebuildRightPillDockers()
             }
         });
 
-        m_rightPinnedLayout->addWidget(btn);
+        m_rightPinnedLayout->addWidget(btn, 0, Qt::AlignCenter);
         m_pinnedDockerButtons.insert(dockId, btn);
     }
 
+    updatePinnedScrollBounds(isHorizontalEdge(m_toolsBoxState.edge));
+    if (m_rightLayout) {
+        m_rightLayout->invalidate();
+        m_rightLayout->activate();
+    }
+    if (m_rightPill) {
+        m_rightPill->adjustSize();
+    }
     updateGeometry();
     syncBrushAndUndoState();
 }
@@ -830,13 +918,15 @@ void MCanvasOverlay::buildEdgeRail()
     addSoftShadow(m_edgeRail);
 
     m_railLayout = new QBoxLayout(QBoxLayout::TopToBottom, m_edgeRail);
-    m_railLayout->setContentsMargins(4, 6, 4, 8);
+    m_railLayout->setContentsMargins(4, 6, 4, 6);
     m_railLayout->setSpacing(6);
     m_railLayout->setAlignment(Qt::AlignCenter);
+    m_railLayout->setSizeConstraint(QLayout::SetFixedSize);
 
     m_railGrip = new QLabel(QStringLiteral("⋯"), m_edgeRail);
-    m_railGrip->setStyleSheet(QStringLiteral("color: rgba(255,255,255,95); font-size: 13px; padding: 1px 2px; background: transparent; border: none;"));
+    m_railGrip->setStyleSheet(QStringLiteral("color: rgba(255,255,255,95); font-size: 13px; padding: 0px; background: transparent; border: none;"));
     m_railGrip->setAlignment(Qt::AlignCenter);
+    m_railGrip->setFixedSize(24, 14);
     m_railGrip->setCursor(Qt::OpenHandCursor);
     m_railGrip->setToolTip(tr("Drag to move & snap Brush Size & Opacity Box"));
     m_railGrip->installEventFilter(this);
@@ -1281,6 +1371,10 @@ void MCanvasOverlay::applyBoxOrientation(HudBoxId id, bool horizontal)
         }
         if (m_leftGrip) {
             m_leftGrip->setText(horizontal ? QStringLiteral("⋮⋮") : QStringLiteral("⋯"));
+            m_leftGrip->setFixedSize(horizontal ? 16 : 24, horizontal ? 24 : 14);
+        }
+        if (m_leftLayout) {
+            m_leftLayout->activate();
         }
         if (m_leftPill) {
             m_leftPill->adjustSize();
@@ -1288,12 +1382,13 @@ void MCanvasOverlay::applyBoxOrientation(HudBoxId id, bool horizontal)
     } else if (id == HudBoxId::ToolsBox && m_rightLayout) {
         m_rightLayout->setDirection(dir);
         m_rightLayout->setContentsMargins(horizontal ? 6 : 4, horizontal ? 4 : 6, horizontal ? 6 : 4, horizontal ? 4 : 6);
-        if (m_rightPinnedLayout) {
-            m_rightPinnedLayout->setDirection(dir);
-        }
+        m_rightLayout->setSpacing(4);
+        updatePinnedScrollBounds(horizontal);
         if (m_rightGrip) {
             m_rightGrip->setText(horizontal ? QStringLiteral("⋮⋮") : QStringLiteral("⋯"));
+            m_rightGrip->setFixedSize(horizontal ? 16 : 24, horizontal ? 24 : 14);
         }
+        m_rightLayout->activate();
         if (m_rightPill) {
             m_rightPill->adjustSize();
         }
@@ -1308,7 +1403,9 @@ void MCanvasOverlay::applyBoxOrientation(HudBoxId id, bool horizontal)
         }
         if (m_railGrip) {
             m_railGrip->setText(horizontal ? QStringLiteral("⋮⋮") : QStringLiteral("⋯"));
+            m_railGrip->setFixedSize(horizontal ? 16 : 24, horizontal ? 24 : 14);
         }
+        m_railLayout->activate();
         if (m_edgeRail) {
             m_edgeRail->adjustSize();
         }

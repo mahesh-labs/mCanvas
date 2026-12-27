@@ -5,6 +5,7 @@
 #include "MCanvasTouchSlider.h"
 #include "MCanvasCompat.h"
 
+#include <QFontMetrics>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -22,10 +23,10 @@ void MCanvasTouchSlider::setOrientation(Qt::Orientation orientation)
 {
     m_orientation = orientation;
     if (m_orientation == Qt::Vertical) {
-        setFixedSize(36, 124);
+        setFixedSize(38, 132);
         setCursor(Qt::SizeVerCursor);
     } else {
-        setFixedSize(124, 36);
+        setFixedSize(150, 36);
         setCursor(Qt::SizeHorCursor);
     }
     updateGeometry();
@@ -92,14 +93,15 @@ qreal MCanvasTouchSlider::ratioToValue(qreal ratio) const
 
 void MCanvasTouchSlider::updateFromPos(const QPointF &pos)
 {
-    const qreal pad = 10.0;
     qreal ratio = 0.0;
     if (m_orientation == Qt::Vertical) {
-        const qreal usable = qMax(1.0, height() - 2.0 * pad);
-        ratio = 1.0 - qBound(0.0, (pos.y() - pad) / usable, 1.0);
+        const qreal trackTop = 8.0;
+        const qreal trackBottom = qMax(trackTop + 1.0, height() - 24.0);
+        ratio = 1.0 - qBound(0.0, (pos.y() - trackTop) / (trackBottom - trackTop), 1.0);
     } else {
-        const qreal usable = qMax(1.0, width() - 2.0 * pad);
-        ratio = qBound(0.0, (pos.x() - pad) / usable, 1.0);
+        const qreal trackLeft = 10.0;
+        const qreal trackRight = qMax(trackLeft + 1.0, width() - 44.0);
+        ratio = qBound(0.0, (pos.x() - trackLeft) / (trackRight - trackLeft), 1.0);
     }
 
     const qreal newVal = ratioToValue(ratio);
@@ -119,12 +121,12 @@ void MCanvasTouchSlider::paintEvent(QPaintEvent *)
     const QString text = QString::number(qRound(m_value)) + m_suffix;
 
     QFont f = font();
-    f.setPixelSize(9);
+    f.setPixelSize(10);
     f.setBold(true);
-    p.setFont(f);
 
     if (m_orientation == Qt::Vertical) {
-        const QRectF trackRect(7.0, 6.0, width() - 14.0, height() - 12.0);
+        // Dedicated track above + clean centered readout row below (never colliding with curved ends!)
+        const QRectF trackRect(9.0, 4.0, width() - 18.0, height() - 24.0);
         const qreal radius = trackRect.width() / 2.0;
 
         QPainterPath trackPath;
@@ -133,7 +135,7 @@ void MCanvasTouchSlider::paintEvent(QPaintEvent *)
         p.setPen(QPen(QColor(255, 255, 255, 35), 1.0));
         p.drawPath(trackPath);
 
-        const qreal fillHeight = qMax(radius * 1.4, trackRect.height() * ratio);
+        const qreal fillHeight = qMax(radius * 1.3, trackRect.height() * ratio);
         QRectF fillRect(trackRect.left(),
                         trackRect.bottom() - fillHeight,
                         trackRect.width(),
@@ -142,22 +144,30 @@ void MCanvasTouchSlider::paintEvent(QPaintEvent *)
         p.save();
         p.setClipPath(trackPath);
         QColor fillCol = m_accent;
-        fillCol.setAlpha(m_dragging ? 235 : 185);
+        fillCol.setAlpha(m_dragging ? 240 : 195);
         p.fillRect(fillRect, fillCol);
         p.restore();
 
-        const qreal thumbY = qBound(trackRect.top() + 8.0,
+        const qreal thumbY = qBound(trackRect.top() + 7.0,
                                     trackRect.bottom() - trackRect.height() * ratio,
-                                    trackRect.bottom() - 8.0);
-        QRectF thumbRect(trackRect.left() + 3.0, thumbY - 3.0, trackRect.width() - 6.0, 6.0);
+                                    trackRect.bottom() - 7.0);
+        QRectF thumbRect(trackRect.left() + 3.0, thumbY - 2.5, trackRect.width() - 6.0, 5.0);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(255, 255, 255, 240));
-        p.drawRoundedRect(thumbRect, 3.0, 3.0);
+        p.setBrush(QColor(255, 255, 255, 245));
+        p.drawRoundedRect(thumbRect, 2.5, 2.5);
 
-        p.setPen(QColor(255, 255, 255, m_dragging ? 255 : 215));
-        p.drawText(rect().adjusted(0, 0, 0, -8), Qt::AlignHCenter | Qt::AlignBottom, text);
+        // Auto-fit text cleanly inside the full rail width below the track
+        while (f.pixelSize() > 8 && QFontMetrics(f).horizontalAdvance(text) > width() - 2) {
+            f.setPixelSize(f.pixelSize() - 1);
+        }
+        p.setFont(f);
+        p.setPen(QColor(235, 235, 242, m_dragging ? 255 : 210));
+        const QRectF labelRect(0.0, trackRect.bottom() + 3.0, width(), height() - trackRect.bottom() - 3.0);
+        p.drawText(labelRect, Qt::AlignCenter, text);
     } else {
-        const QRectF trackRect(6.0, 7.0, width() - 12.0, height() - 14.0);
+        // Dedicated track on left + clean aligned readout slot on right (never overlapped by thumb!)
+        const qreal labelW = 38.0;
+        const QRectF trackRect(6.0, 8.0, width() - labelW - 10.0, height() - 16.0);
         const qreal radius = trackRect.height() / 2.0;
 
         QPainterPath trackPath;
@@ -166,7 +176,7 @@ void MCanvasTouchSlider::paintEvent(QPaintEvent *)
         p.setPen(QPen(QColor(255, 255, 255, 35), 1.0));
         p.drawPath(trackPath);
 
-        const qreal fillWidth = qMax(radius * 1.4, trackRect.width() * ratio);
+        const qreal fillWidth = qMax(radius * 1.3, trackRect.width() * ratio);
         QRectF fillRect(trackRect.left(),
                         trackRect.top(),
                         fillWidth,
@@ -175,20 +185,25 @@ void MCanvasTouchSlider::paintEvent(QPaintEvent *)
         p.save();
         p.setClipPath(trackPath);
         QColor fillCol = m_accent;
-        fillCol.setAlpha(m_dragging ? 235 : 185);
+        fillCol.setAlpha(m_dragging ? 240 : 195);
         p.fillRect(fillRect, fillCol);
         p.restore();
 
-        const qreal thumbX = qBound(trackRect.left() + 8.0,
+        const qreal thumbX = qBound(trackRect.left() + 7.0,
                                     trackRect.left() + trackRect.width() * ratio,
-                                    trackRect.right() - 8.0);
-        QRectF thumbRect(thumbX - 3.0, trackRect.top() + 3.0, 6.0, trackRect.height() - 6.0);
+                                    trackRect.right() - 7.0);
+        QRectF thumbRect(thumbX - 2.5, trackRect.top() + 3.0, 5.0, trackRect.height() - 6.0);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(255, 255, 255, 240));
-        p.drawRoundedRect(thumbRect, 3.0, 3.0);
+        p.setBrush(QColor(255, 255, 255, 245));
+        p.drawRoundedRect(thumbRect, 2.5, 2.5);
 
-        p.setPen(QColor(255, 255, 255, m_dragging ? 255 : 220));
-        p.drawText(rect().adjusted(10, 0, -10, 0), Qt::AlignVCenter | Qt::AlignRight, text);
+        while (f.pixelSize() > 8 && QFontMetrics(f).horizontalAdvance(text) > labelW - 2) {
+            f.setPixelSize(f.pixelSize() - 1);
+        }
+        p.setFont(f);
+        p.setPen(QColor(235, 235, 242, m_dragging ? 255 : 215));
+        const QRectF labelRect(trackRect.right() + 4.0, 0.0, labelW, height());
+        p.drawText(labelRect, Qt::AlignCenter, text);
     }
 }
 
