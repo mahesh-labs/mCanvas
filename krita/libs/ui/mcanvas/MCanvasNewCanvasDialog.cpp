@@ -3,6 +3,8 @@
  */
 
 #include "MCanvasNewCanvasDialog.h"
+#include "MCanvasIcons.h"
+#include "MCanvasTheme.h"
 
 #include "KisDocument.h"
 #include "KisPart.h"
@@ -140,7 +142,9 @@ MCanvasNewCanvasDialog::MCanvasNewCanvasDialog(QWidget *parent)
     auto *closeBtn = new QToolButton(m_dragHeader);
     closeBtn->setObjectName(QStringLiteral("mcanvasWinCloseBtn"));
     closeBtn->setCursor(Qt::ArrowCursor);
-    closeBtn->setText(QStringLiteral("✕"));
+    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight, 16));
+    closeBtn->setIconSize(QSize(16, 16));
+    closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     closeBtn->setToolTip(tr("Close"));
     connect(closeBtn, &QToolButton::clicked, this, &QDialog::reject);
     topRow->addWidget(closeBtn);

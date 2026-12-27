@@ -134,7 +134,9 @@ private:
     void decorateDialog(QDialog *dlg);
     Qt::Edges resizeEdgesAt(const QPoint &localPos) const;
     Qt::Edges resizeEdgesForWidget(QWidget *w, const QPoint &localPos) const;
-    void openTimelineInBottomDrawer(QDockWidget *timelineDock);
+    void openTimelineInBottomDrawer(QDockWidget *timelineDock, bool curvesMode = false);
+    void switchAnimationDrawerMode(bool curvesMode);
+    void refreshAllButtonIcons();
     void updateTimelineActiveLayerLabel();
     void hideLegacyDesktopChrome();
     void restoreClassicDesktopChrome();
@@ -220,13 +222,17 @@ private:
     QFrame *m_bottomPill {nullptr};
     QToolButton *m_restoreHudBtn {nullptr};
 
-    // Dedicated Bottom Animation Timeline Drawer (active layer row only)
+    // Dedicated Bottom Animation Drawer (Timeline <-> Curves switch, active layer row)
     QFrame *m_timelineDrawer {nullptr};
     QHBoxLayout *m_timelineHeaderLayout {nullptr};
     QHBoxLayout *m_timelineBodyLayout {nullptr};
+    QToolButton *m_timelineModeBtn {nullptr};
+    QToolButton *m_curvesModeBtn {nullptr};
+    QToolButton *m_timelineCloseBtn {nullptr};
     QLabel *m_timelineLayerBadge {nullptr};
     QComboBox *m_timelineThumbCombo {nullptr};
     int m_timelineThumbMode {0}; // 0=No, 1=Small, 2=Medium, 3=Large
+    bool m_animationCurvesMode {false};
     QPointer<QDockWidget> m_hostedTimelineDock;
     QPointer<QWidget> m_hostedTimelineTitleBar;
     QPointer<QWidget> m_hostedTimelineView;

@@ -6,6 +6,7 @@
 
 #include "MCanvasCompat.h"
 #include "MCanvasGalleryWidget.h"
+#include "MCanvasIcons.h"
 #include "MCanvasNotifications.h"
 #include "MCanvasPopover.h"
 #include "MCanvasSheets.h"
@@ -46,6 +47,7 @@
 #include <QBoxLayout>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QCursor>
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -67,10 +69,12 @@
 #include <QScrollArea>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QTabletEvent>
 #include <QTime>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QTouchEvent>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -148,23 +152,19 @@ QToolButton *makeIconBtn(const QString &kritaIconName,
                          QWidget *parent,
                          bool checkable = false)
 {
+    Q_UNUSED(fallbackGlyph);
     auto *btn = new QToolButton(parent);
     btn->setObjectName(QStringLiteral("mcanvasIconBtn"));
     btn->setToolTip(tooltip);
     btn->setCheckable(checkable);
+    btn->setCursor(Qt::PointingHandCursor);
 
-    QIcon ic;
-    if (!kritaIconName.isEmpty()) {
-        ic = KisIconUtils::loadIcon(kritaIconName);
-    }
-    if (!ic.isNull()) {
-        btn->setIcon(ic);
-        btn->setIconSize(QSize(20, 20));
-        btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    } else {
-        btn->setText(fallbackGlyph);
-        btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    }
+    const bool isLight = (MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight);
+    const QString key = kritaIconName.isEmpty() ? QStringLiteral("panel") : kritaIconName;
+    btn->setProperty("mcanvasIconKey", key);
+    btn->setIcon(MCanvasIcons::icon(key, isLight, 20));
+    btn->setIconSize(QSize(20, 20));
+    btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     return btn;
 }
 
@@ -728,43 +728,37 @@ void MCanvasOverlay::buildTopPills()
 
 QIcon MCanvasOverlay::iconForDocker(const QString &dockerId, const QString &title, QString *fallbackGlyph) const
 {
-    struct IconMap { const char *id; const char *icon; const char *glyph; };
-    static const IconMap kMap[] = {
-        {"KisLayerBox", "layer-visible-on", "❐"},
-        {"TimelineDocker", "animation_play", "▶"},
-        {"PresetDocker", "krita_tool_freehand", "🖌"},
-        {"PaletteDocker", "palette", "🎨"},
-        {"OverviewDocker", "view-preview", "🗺"},
-        {"History", "edit-undo", "⏱"},
-        {"OnionSkinsDocker", "onion_skin_options", "◎"},
-        {"AnimationCurvesDocker", "bezier-curve", "〰"},
-        {"GridDocker", "grid", "▦"},
-        {"ChannelDocker", "channels", "◐"},
-        {"CompositionDocker", "view-list-icons", "☰"},
-        {"SvgSymbolCollectionDocker", "shapes", "◇"},
-        {"TextProperties", "draw-text", "T"},
-        {"RecorderDocker", "media-record", "⏺"},
-        {"StoryboardDocker", "view-list-details", "▤"},
-        {"ToolBox", "tools", "⚒"},
-        {"BrushHud", "configure", "◈"},
-        {"WideGamutColorSelector", "color-management", "◉"},
-        {"ColorSelectorNg", "color-management", "◉"},
-        {"SmallColorSelector", "color-management", "◉"},
-    };
-
-    for (const auto &entry : kMap) {
-        if (dockerId == QLatin1String(entry.id)) {
-            if (fallbackGlyph) *fallbackGlyph = QString::fromUtf8(entry.glyph);
-            QIcon ic = KisIconUtils::loadIcon(QLatin1String(entry.icon));
-            if (!ic.isNull()) return ic;
-            return QIcon();
-        }
-    }
-
+    Q_UNUSED(title);
     if (fallbackGlyph) {
-        *fallbackGlyph = title.isEmpty() ? QStringLiteral("□") : title.left(1).toUpper();
+        *fallbackGlyph = title.isEmpty() ? QStringLiteral("+") : title.left(1).toUpper();
     }
-    return QIcon();
+    const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
+    const QString key = MCanvasIcons::iconKeyForDocker(dockerId);
+    return MCanvasIcons::icon(key, isLight, 20);
+}
+
+void MCanvasOverlay::refreshAllButtonIcons()
+{
+    const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
+    auto refreshTree = [isLight](QWidget *root) {
+        if (!root) return;
+        const QList<QToolButton *> btns = root->findChildren<QToolButton *>();
+        for (QToolButton *btn : btns) {
+            const QString key = btn->property("mcanvasIconKey").toString();
+            if (!key.isEmpty()) {
+                const int sz = btn->iconSize().width() > 0 ? btn->iconSize().width() : 20;
+                btn->setIcon(MCanvasIcons::icon(key, isLight, sz));
+            }
+        }
+    };
+    refreshTree(m_leftPill);
+    refreshTree(m_rightPill);
+    refreshTree(m_edgeRail);
+    refreshTree(m_timelineDrawer);
+    refreshTree(m_bottomPill);
+    if (m_restoreHudBtn) {
+        m_restoreHudBtn->setIcon(MCanvasIcons::icon(QStringLiteral("gallery"), isLight, 20));
+    }
 }
 
 void MCanvasOverlay::updatePinnedScrollBounds(bool horizontal)
@@ -850,6 +844,7 @@ void MCanvasOverlay::rebuildRightPillDockers()
 
         auto *btn = new QToolButton(m_rightPinnedInner);
         btn->setObjectName(QStringLiteral("mcanvasIconBtn"));
+        btn->setProperty("mcanvasIconKey", MCanvasIcons::iconKeyForDocker(dockId));
         btn->setCursor(Qt::PointingHandCursor);
         btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         btn->setToolTip(title + tr(" (right-click to remove)"));
@@ -1017,11 +1012,62 @@ void MCanvasOverlay::buildTimelineDrawer()
     root->setContentsMargins(10, 6, 10, 8);
     root->setSpacing(4);
 
-    // Top row of Bottom Animation Drawer: Active Layer Badge + Krita's Timeline Transport Controls + Close
+    // Top row of Bottom Animation Drawer: [Timeline | Curves] switch + Active Layer Badge + Controls + Close
     auto *topRow = new QWidget(m_timelineDrawer);
     auto *topLayout = new QHBoxLayout(topRow);
     topLayout->setContentsMargins(0, 0, 0, 0);
-    topLayout->setSpacing(8);
+    topLayout->setSpacing(6);
+
+    // Segmented switch between Animation Timeline & Animation Curves
+    auto *modeSwitchFrame = new QFrame(topRow);
+    modeSwitchFrame->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,20); border-radius: 11px; }"));
+    auto *modeSwitchLayout = new QHBoxLayout(modeSwitchFrame);
+    modeSwitchLayout->setContentsMargins(2, 2, 2, 2);
+    modeSwitchLayout->setSpacing(2);
+
+    const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
+    const QString segBtnQss = QStringLiteral(
+        "QToolButton { background: transparent; color: #AEAEB2; border: none; border-radius: 9px; "
+        "padding: 3px 9px; font-size: 11px; font-weight: 600; }"
+        "QToolButton:hover { background: rgba(255,255,255,14); color: #FFFFFF; }"
+        "QToolButton:checked { background: palette(highlight); color: #FFFFFF; }");
+
+    m_timelineModeBtn = new QToolButton(modeSwitchFrame);
+    m_timelineModeBtn->setObjectName(QStringLiteral("mcanvasNavBtn"));
+    m_timelineModeBtn->setProperty("mcanvasIconKey", QStringLiteral("timeline"));
+    m_timelineModeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("timeline"), isLight, 14));
+    m_timelineModeBtn->setIconSize(QSize(14, 14));
+    m_timelineModeBtn->setText(tr("Timeline"));
+    m_timelineModeBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_timelineModeBtn->setCheckable(true);
+    m_timelineModeBtn->setChecked(true);
+    m_timelineModeBtn->setCursor(Qt::PointingHandCursor);
+    m_timelineModeBtn->setToolTip(tr("Switch to Animation Timeline"));
+    m_timelineModeBtn->setStyleSheet(segBtnQss);
+    connect(m_timelineModeBtn, &QToolButton::clicked, this, [this]() {
+        switchAnimationDrawerMode(false);
+    });
+
+    m_curvesModeBtn = new QToolButton(modeSwitchFrame);
+    m_curvesModeBtn->setObjectName(QStringLiteral("mcanvasNavBtn"));
+    m_curvesModeBtn->setProperty("mcanvasIconKey", QStringLiteral("curves"));
+    m_curvesModeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("curves"), isLight, 14));
+    m_curvesModeBtn->setIconSize(QSize(14, 14));
+    m_curvesModeBtn->setText(tr("Curves"));
+    m_curvesModeBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_curvesModeBtn->setCheckable(true);
+    m_curvesModeBtn->setChecked(false);
+    m_curvesModeBtn->setCursor(Qt::PointingHandCursor);
+    m_curvesModeBtn->setToolTip(tr("Switch to Animation Curves"));
+    m_curvesModeBtn->setStyleSheet(segBtnQss);
+    connect(m_curvesModeBtn, &QToolButton::clicked, this, [this]() {
+        switchAnimationDrawerMode(true);
+    });
+
+    modeSwitchLayout->addWidget(m_timelineModeBtn);
+    modeSwitchLayout->addWidget(m_curvesModeBtn);
+    topLayout->addWidget(modeSwitchFrame);
 
     m_timelineLayerBadge = new QLabel(tr("Active Layer"), topRow);
     m_timelineLayerBadge->setStyleSheet(QStringLiteral(
@@ -1045,7 +1091,7 @@ void MCanvasOverlay::buildTimelineDrawer()
         m_timelineThumbMode = qBound(0, idx, 3);
         KSharedConfig::openConfig()->group(QStringLiteral("mCanvas")).writeEntry(
             QStringLiteral("TimelineThumbMode"), m_timelineThumbMode);
-        if (m_hostedTimelineView) {
+        if (m_hostedTimelineView && !m_animationCurvesMode) {
             QMetaObject::invokeMethod(m_hostedTimelineView, "setFrameThumbnailMode", Q_ARG(int, m_timelineThumbMode));
         }
         updateGeometry();
@@ -1058,12 +1104,16 @@ void MCanvasOverlay::buildTimelineDrawer()
     m_timelineHeaderLayout->setSpacing(0);
     topLayout->addWidget(controlsHost, 1);
 
-    auto *closeBtn = new QToolButton(topRow);
-    closeBtn->setObjectName(QStringLiteral("mcanvasPopoverHeaderBtn"));
-    closeBtn->setText(QStringLiteral("✕"));
-    closeBtn->setToolTip(tr("Close Animation Timeline"));
-    connect(closeBtn, &QToolButton::clicked, this, &MCanvasOverlay::closeTimelineDrawer);
-    topLayout->addWidget(closeBtn);
+    m_timelineCloseBtn = new QToolButton(topRow);
+    m_timelineCloseBtn->setObjectName(QStringLiteral("mcanvasPopoverHeaderBtn"));
+    m_timelineCloseBtn->setProperty("mcanvasIconKey", QStringLiteral("close"));
+    m_timelineCloseBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 16));
+    m_timelineCloseBtn->setIconSize(QSize(16, 16));
+    m_timelineCloseBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_timelineCloseBtn->setCursor(Qt::PointingHandCursor);
+    m_timelineCloseBtn->setToolTip(tr("Close Animation Drawer"));
+    connect(m_timelineCloseBtn, &QToolButton::clicked, this, &MCanvasOverlay::closeTimelineDrawer);
+    topLayout->addWidget(m_timelineCloseBtn);
 
     root->addWidget(topRow);
 
@@ -1074,13 +1124,31 @@ void MCanvasOverlay::buildTimelineDrawer()
     root->addWidget(bodyHost, 1);
 }
 
-void MCanvasOverlay::openTimelineInBottomDrawer(QDockWidget *timelineDock)
+void MCanvasOverlay::switchAnimationDrawerMode(bool curvesMode)
+{
+    QDockWidget *targetDock = curvesMode
+        ? findDocker({QStringLiteral("AnimationCurvesDocker")})
+        : findDocker({QStringLiteral("TimelineDocker")});
+    if (!targetDock) {
+        if (m_timelineModeBtn) m_timelineModeBtn->setChecked(!m_animationCurvesMode);
+        if (m_curvesModeBtn) m_curvesModeBtn->setChecked(m_animationCurvesMode);
+        return;
+    }
+    if (m_timelineDrawer->isVisible() && m_hostedTimelineDock == targetDock) {
+        if (m_timelineModeBtn) m_timelineModeBtn->setChecked(!curvesMode);
+        if (m_curvesModeBtn) m_curvesModeBtn->setChecked(curvesMode);
+        return;
+    }
+    openTimelineInBottomDrawer(targetDock, curvesMode);
+}
+
+void MCanvasOverlay::openTimelineInBottomDrawer(QDockWidget *timelineDock, bool curvesMode)
 {
     if (!timelineDock) {
         return;
     }
 
-    // Toggle closed if already open
+    // Toggle closed if already open showing this exact dock
     if (m_timelineDrawer->isVisible() && m_hostedTimelineDock == timelineDock) {
         closeTimelineDrawer();
         return;
@@ -1094,9 +1162,14 @@ void MCanvasOverlay::openTimelineInBottomDrawer(QDockWidget *timelineDock)
         return;
     }
 
+    m_animationCurvesMode = curvesMode || (timelineDock->objectName() == QLatin1String("AnimationCurvesDocker"));
     m_hostedTimelineDock = timelineDock;
     m_hostedTimelineTitleBar = titleBar;
     m_hostedTimelineView = framesView;
+
+    if (m_timelineModeBtn) m_timelineModeBtn->setChecked(!m_animationCurvesMode);
+    if (m_curvesModeBtn) m_curvesModeBtn->setChecked(m_animationCurvesMode);
+    if (m_timelineThumbCombo) m_timelineThumbCombo->setVisible(!m_animationCurvesMode);
 
     if (titleBar) {
         timelineDock->setTitleBarWidget(nullptr);
@@ -1116,9 +1189,11 @@ void MCanvasOverlay::openTimelineInBottomDrawer(QDockWidget *timelineDock)
     m_timelineBodyLayout->addWidget(framesView);
     framesView->show();
 
-    // Activate single active-layer row mode + saved thumbnail view mode
-    QMetaObject::invokeMethod(framesView, "setSingleActiveLayerMode", Q_ARG(bool, true));
-    QMetaObject::invokeMethod(framesView, "setFrameThumbnailMode", Q_ARG(int, m_timelineThumbMode));
+    if (!m_animationCurvesMode) {
+        // Activate single active-layer row mode + saved thumbnail view mode on Timeline
+        QMetaObject::invokeMethod(framesView, "setSingleActiveLayerMode", Q_ARG(bool, true));
+        QMetaObject::invokeMethod(framesView, "setFrameThumbnailMode", Q_ARG(int, m_timelineThumbMode));
+    }
 
     updateTimelineActiveLayerLabel();
     m_timelineDrawer->show();
@@ -1130,8 +1205,10 @@ void MCanvasOverlay::openTimelineInBottomDrawer(QDockWidget *timelineDock)
 void MCanvasOverlay::closeTimelineDrawer()
 {
     if (m_hostedTimelineView) {
-        QMetaObject::invokeMethod(m_hostedTimelineView, "setFrameThumbnailMode", Q_ARG(int, 0));
-        QMetaObject::invokeMethod(m_hostedTimelineView, "setSingleActiveLayerMode", Q_ARG(bool, false));
+        if (!m_animationCurvesMode) {
+            QMetaObject::invokeMethod(m_hostedTimelineView, "setFrameThumbnailMode", Q_ARG(int, 0));
+            QMetaObject::invokeMethod(m_hostedTimelineView, "setSingleActiveLayerMode", Q_ARG(bool, false));
+        }
         m_timelineBodyLayout->removeWidget(m_hostedTimelineView);
         if (m_hostedTimelineDock) {
             m_hostedTimelineView->setParent(m_hostedTimelineDock);
@@ -1281,6 +1358,7 @@ void MCanvasOverlay::reloadCustomStyleSettings()
             .arg(rgb, accent.lighter(140).name()));
     }
 
+    refreshAllButtonIcons();
     updateColorSwatch();
     updateDocumentPill();
     updateGeometry();
@@ -1370,7 +1448,7 @@ void MCanvasOverlay::applyBoxOrientation(HudBoxId id, bool horizontal)
             m_docPillBtn->setVisible(horizontal);
         }
         if (m_leftGrip) {
-            m_leftGrip->setText(horizontal ? QStringLiteral("⋮⋮") : QStringLiteral("⋯"));
+            m_leftGrip->setText(horizontal ? QStringLiteral("::") : QStringLiteral("•••"));
             m_leftGrip->setFixedSize(horizontal ? 16 : 24, horizontal ? 24 : 14);
         }
         if (m_leftLayout) {
@@ -1385,7 +1463,7 @@ void MCanvasOverlay::applyBoxOrientation(HudBoxId id, bool horizontal)
         m_rightLayout->setSpacing(4);
         updatePinnedScrollBounds(horizontal);
         if (m_rightGrip) {
-            m_rightGrip->setText(horizontal ? QStringLiteral("⋮⋮") : QStringLiteral("⋯"));
+            m_rightGrip->setText(horizontal ? QStringLiteral("::") : QStringLiteral("•••"));
             m_rightGrip->setFixedSize(horizontal ? 16 : 24, horizontal ? 24 : 14);
         }
         m_rightLayout->activate();
@@ -1402,7 +1480,7 @@ void MCanvasOverlay::applyBoxOrientation(HudBoxId id, bool horizontal)
             m_opacitySlider->setOrientation(horizontal ? Qt::Horizontal : Qt::Vertical);
         }
         if (m_railGrip) {
-            m_railGrip->setText(horizontal ? QStringLiteral("⋮⋮") : QStringLiteral("⋯"));
+            m_railGrip->setText(horizontal ? QStringLiteral("::") : QStringLiteral("•••"));
             m_railGrip->setFixedSize(horizontal ? 16 : 24, horizontal ? 24 : 14);
         }
         m_railLayout->activate();
@@ -1843,13 +1921,20 @@ void MCanvasOverlay::updateGeometry()
     m_winControlsPill->move(qMax(margin, w - m_winControlsPill->width() - margin), margin);
 #endif
 
-    // 2. Bottom Animation Timeline Drawer spans the full bottom edge when open
+    // 2. Bottom Animation Drawer (Timeline or Curves) spans the full bottom edge when open
     if (m_timelineDrawer->isVisible()) {
         int desiredH = 136;
-        if (m_timelineThumbMode == 1) desiredH = 156;
-        else if (m_timelineThumbMode == 2) desiredH = 186;
-        else if (m_timelineThumbMode == 3) desiredH = 226;
-        const int drawerH = qMin(desiredH, qMax(128, int(h * 0.36)));
+        if (m_animationCurvesMode) {
+            desiredH = 248;
+        } else if (m_timelineThumbMode == 1) {
+            desiredH = 156;
+        } else if (m_timelineThumbMode == 2) {
+            desiredH = 186;
+        } else if (m_timelineThumbMode == 3) {
+            desiredH = 226;
+        }
+        const double maxRatio = m_animationCurvesMode ? 0.44 : 0.36;
+        const int drawerH = qMin(desiredH, qMax(128, int(h * maxRatio)));
         const int drawerW = qMax(300, w - 2 * margin);
         m_timelineDrawer->setGeometry(margin, h - drawerH - margin, drawerW, drawerH);
         m_timelineDrawer->raise();
@@ -2130,7 +2215,7 @@ void MCanvasOverlay::updateBottomContextPill()
         addIconAction(QStringLiteral("edit-clear"), QStringLiteral("⌫"), tr("Clear Selection Content"), [this]() {
             if (QAction *a = findAction(QStringLiteral("clear"))) a->trigger();
         });
-        addIconAction(QStringLiteral("select-none"), QStringLiteral("✕"), tr("Deselect"), [this]() {
+        addIconAction(QStringLiteral("close"), QStringLiteral("X"), tr("Deselect"), [this]() {
             if (QAction *a = findAction(QStringLiteral("deselect"))) a->trigger();
         });
         addIconAction(QStringLiteral("dialog-ok-apply"), QStringLiteral("✓"), tr("Back to Brush"), []() {
@@ -2231,7 +2316,12 @@ void MCanvasOverlay::openSpecificDocker(QDockWidget *dock)
     }
     if (dock->objectName() == QStringLiteral("TimelineDocker")) {
         closePopover();
-        openTimelineInBottomDrawer(dock);
+        openTimelineInBottomDrawer(dock, false);
+        return;
+    }
+    if (dock->objectName() == QStringLiteral("AnimationCurvesDocker")) {
+        closePopover();
+        openTimelineInBottomDrawer(dock, true);
         return;
     }
     const QString key = QStringLiteral("docker:") + dock->objectName();
@@ -2364,7 +2454,9 @@ void MCanvasOverlay::decorateDialog(QDialog *dlg)
         auto *closeBtn = new QToolButton(titleBar);
         closeBtn->setObjectName(QStringLiteral("mcanvasWinCloseBtn"));
         closeBtn->setCursor(Qt::ArrowCursor);
-        closeBtn->setText(QStringLiteral("✕"));
+        closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), m_themeMode == MCanvasTheme::StudioLight, 16));
+        closeBtn->setIconSize(QSize(16, 16));
+        closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
         closeBtn->setToolTip(tr("Close"));
         connect(closeBtn, &QToolButton::clicked, dlg, &QDialog::reject);
         tbLayout->addWidget(closeBtn);
@@ -2615,21 +2707,58 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
     }
 #endif
 
-    if (event->type() == QEvent::MouseButtonPress && m_popover && m_popover->isVisible() && !m_popover->isPinned()) {
-        auto *me = static_cast<QMouseEvent *>(event);
-        QWidget *w = qobject_cast<QWidget *>(watched);
-        if (w && w->window() == m_mainWindow) {
-            const QPoint localPos = m_mainWindow->mapFromGlobal(MCanvasCompat::eventGlobalPos(me));
-            const bool insideChrome =
-                m_popover->geometry().contains(localPos) ||
-                m_leftPill->geometry().contains(localPos) ||
-                m_rightPill->geometry().contains(localPos) ||
-                (m_winControlsPill->isVisible() && m_winControlsPill->geometry().contains(localPos)) ||
-                m_edgeRail->geometry().contains(localPos) ||
-                (m_bottomPill->isVisible() && m_bottomPill->geometry().contains(localPos)) ||
-                (m_timelineDrawer->isVisible() && m_timelineDrawer->geometry().contains(localPos));
-            if (!insideChrome) {
-                closePopover();
+    // Clicking / tapping / stylus-pressing outside any open unpinned popover immediately closes it!
+    if (m_popover && m_popover->isVisible() && !m_popover->isPinned() &&
+        !QApplication::activePopupWidget() && !QApplication::activeModalWidget()) {
+        bool isOutsidePress = false;
+        QPoint globalPressPos;
+
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            globalPressPos = MCanvasCompat::eventGlobalPos(me);
+            isOutsidePress = true;
+        } else if (event->type() == QEvent::TabletPress) {
+            auto *te = static_cast<QTabletEvent *>(event);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            globalPressPos = te->globalPosition().toPoint();
+#else
+            globalPressPos = te->globalPos();
+#endif
+            isOutsidePress = true;
+        } else if (event->type() == QEvent::TouchBegin) {
+            auto *te = static_cast<QTouchEvent *>(event);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            if (!te->points().isEmpty()) {
+                globalPressPos = te->points().first().globalPosition().toPoint();
+                isOutsidePress = true;
+            }
+#else
+            if (!te->touchPoints().isEmpty()) {
+                globalPressPos = te->touchPoints().first().screenPos().toPoint();
+                isOutsidePress = true;
+            }
+#endif
+        }
+
+        if (isOutsidePress) {
+            QWidget *w = qobject_cast<QWidget *>(watched);
+            QWindow *winObj = qobject_cast<QWindow *>(watched);
+            const bool belongsToMainWin =
+                (w && w->window() == m_mainWindow) ||
+                (winObj && m_mainWindow->windowHandle() &&
+                 (winObj == m_mainWindow->windowHandle() || winObj->parent() == m_mainWindow->windowHandle()));
+
+            if (belongsToMainWin) {
+                const QPoint localPos = m_mainWindow->mapFromGlobal(globalPressPos);
+                const bool insidePopover = m_popover->geometry().contains(localPos);
+                // Keep HUD trigger pills excluded so tapping a pill's own toggle button toggles cleanly
+                const bool insideTriggerPill =
+                    (m_leftPill && m_leftPill->isVisible() && m_leftPill->geometry().contains(localPos)) ||
+                    (m_rightPill && m_rightPill->isVisible() && m_rightPill->geometry().contains(localPos));
+
+                if (!insidePopover && !insideTriggerPill) {
+                    closePopover();
+                }
             }
         }
     }

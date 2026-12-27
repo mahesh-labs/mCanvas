@@ -12,6 +12,7 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
+import android.app.Dialog;
 import android.app.ForegroundServiceStartNotAllowedException;
 import android.app.ServiceStartNotAllowedException;
 import android.content.Intent;
@@ -25,6 +26,9 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.RequiresApi;
@@ -50,6 +54,8 @@ public class MainActivity extends QtActivity {
     private boolean serviceStarted = false;
     private boolean inFullScreen = false;
     private DonationDialog mDonationDialog = null;
+    private Dialog mLoadingDialog = null;
+    private TextView mLoadingStatusView = null;
 
     @Override
     @SuppressLint("MissingSuperCall")
@@ -336,15 +342,51 @@ public class MainActivity extends QtActivity {
 
     private void showDonationDialogInternal(boolean splash, byte[] splashBytes, String splashArtist, String splashVersion) {
         QtNative.activity().runOnUiThread(() -> {
+            if (splash) {
+                // Use our minimal custom mCanvas loading screen instead of Krita's splash/donation dialog
+                if (applicationLoaded) {
+                    JNIWrappers.onSplashDialogDismissed();
+                    return;
+                }
+                if (mLoadingDialog == null) {
+                    try {
+                        Dialog dlg = new Dialog(MainActivity.this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+                        dlg.setContentView(R.layout.mcanvas_loading_screen);
+                        dlg.setCancelable(false);
+                        dlg.setCanceledOnTouchOutside(false);
+                        Window w = dlg.getWindow();
+                        if (w != null) {
+                            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+                            w.setBackgroundDrawableResource(android.R.color.transparent);
+                        }
+                        mLoadingStatusView = dlg.findViewById(R.id.mcanvasLoadingStatus);
+                        if (mLoadingStatusView != null && applicationLoadingText != null && !applicationLoadingText.isEmpty()) {
+                            mLoadingStatusView.setText(applicationLoadingText);
+                        }
+                        dlg.setOnDismissListener(dialogInterface -> {
+                            JNIWrappers.onSplashDialogDismissed();
+                            if (dialogInterface == mLoadingDialog) {
+                                mLoadingDialog = null;
+                                mLoadingStatusView = null;
+                            }
+                        });
+                        mLoadingDialog = dlg;
+                        dlg.show();
+                    } catch (Exception e) {
+                        Log.e(TAG, "Exception showing mCanvas loading screen", e);
+                        JNIWrappers.onSplashDialogDismissed();
+                    }
+                }
+                return;
+            }
+
             if (mDonationDialog == null) {
                 try {
-                    mDonationDialog = new DonationDialog(MainActivity.this, splash);
+                    mDonationDialog = new DonationDialog(MainActivity.this, false);
                     updateDonationDialog();
                     AlertDialog alertDialog = mDonationDialog.getAlertDialog();
                     alertDialog.setOnDismissListener(dialogInterface -> {
-                        if (splash) {
-                            JNIWrappers.onSplashDialogDismissed();
-                        }
                         if (mDonationDialog != null) {
                             if (dialogInterface == mDonationDialog.getAlertDialog()) {
                                 Log.d(TAG, "Donation dialog dismissed, clearing");
@@ -355,14 +397,6 @@ public class MainActivity extends QtActivity {
                         }
                     });
                     alertDialog.show();
-
-                    if (splash) {
-                        Bitmap bitmap = loadSplashImageBitmap(splashBytes);
-                        if (bitmap != null) {
-                            mDonationDialog.setSplashContents(bitmap, combineSplashText(splashArtist, splashVersion));
-                        }
-                    }
-
                     updateDonationDialogProductsInternal(mDonationDialog);
                 } catch (Exception e) {
                     Log.e(TAG, "Exception showing donation dialog", e);
@@ -417,6 +451,19 @@ public class MainActivity extends QtActivity {
     public static void setLoaded(boolean loaded) {
         Log.d(TAG, "setLoaded " + loaded);
         applicationLoaded = loaded;
+        doWithMainActivity((MainActivity activity) -> {
+            activity.runOnUiThread(() -> {
+                if (loaded && activity.mLoadingDialog != null) {
+                    try {
+                        activity.mLoadingDialog.dismiss();
+                    } catch (Exception e) {
+                        Log.w(TAG, "Failed dismissing mCanvas loading screen", e);
+                    }
+                    activity.mLoadingDialog = null;
+                    activity.mLoadingStatusView = null;
+                }
+            });
+        });
         updateDonationDialog();
     }
 
@@ -424,6 +471,13 @@ public class MainActivity extends QtActivity {
     public static void setLoadingText(String loadingText) {
         Log.d(TAG, "setLoadingText " + loadingText);
         applicationLoadingText = loadingText;
+        doWithMainActivity((MainActivity activity) -> {
+            activity.runOnUiThread(() -> {
+                if (activity.mLoadingStatusView != null && loadingText != null && !loadingText.isEmpty()) {
+                    activity.mLoadingStatusView.setText(loadingText);
+                }
+            });
+        });
         updateDonationDialog();
     }
 

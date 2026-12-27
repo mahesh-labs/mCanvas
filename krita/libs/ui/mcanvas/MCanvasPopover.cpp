@@ -3,6 +3,8 @@
  */
 
 #include "MCanvasPopover.h"
+#include "MCanvasIcons.h"
+#include "MCanvasTheme.h"
 
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -47,9 +49,13 @@ MCanvasPopover::MCanvasPopover(QWidget *parent)
     m_titleLabel->setObjectName(QStringLiteral("mcanvasPopoverTitle"));
     headerLayout->addWidget(m_titleLabel, 1);
 
+    const bool isLight = (MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight);
+
     m_pinButton = new QToolButton(m_header);
     m_pinButton->setObjectName(QStringLiteral("mcanvasPopoverHeaderBtn"));
-    m_pinButton->setText(QStringLiteral("📌"));
+    m_pinButton->setIcon(MCanvasIcons::icon(QStringLiteral("pin"), isLight, 16));
+    m_pinButton->setIconSize(QSize(16, 16));
+    m_pinButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_pinButton->setToolTip(tr("Pin panel open while drawing"));
     m_pinButton->setCheckable(true);
     connect(m_pinButton, &QToolButton::toggled, this, &MCanvasPopover::setPinned);
@@ -57,7 +63,9 @@ MCanvasPopover::MCanvasPopover(QWidget *parent)
 
     m_closeButton = new QToolButton(m_header);
     m_closeButton->setObjectName(QStringLiteral("mcanvasPopoverHeaderBtn"));
-    m_closeButton->setText(QStringLiteral("✕"));
+    m_closeButton->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 16));
+    m_closeButton->setIconSize(QSize(16, 16));
+    m_closeButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_closeButton->setToolTip(tr("Close panel"));
     connect(m_closeButton, &QToolButton::clicked, this, [this]() {
         releaseContent();
@@ -150,6 +158,13 @@ void MCanvasPopover::setPinned(bool pinned)
 
 void MCanvasPopover::showAnchored(const QRect &anchorRect, const QSize &preferredSize, Qt::Alignment horizontalAlign)
 {
+    const bool isLight = (MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight);
+    if (m_pinButton) {
+        m_pinButton->setIcon(MCanvasIcons::icon(QStringLiteral("pin"), isLight, 16));
+    }
+    if (m_closeButton) {
+        m_closeButton->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 16));
+    }
     m_lastAnchor = anchorRect;
     m_lastPreferredSize = preferredSize;
     m_lastAlign = horizontalAlign;

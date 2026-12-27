@@ -5,6 +5,7 @@
 #include "MCanvasNotifications.h"
 
 #include "MCanvasCompat.h"
+#include "MCanvasIcons.h"
 #include "MCanvasTheme.h"
 
 #include <KConfigGroup>
@@ -420,7 +421,9 @@ void MCanvasToastHost::showToast(const MCanvasNotificationItem &item)
     }
 
     auto *closeBtn = new QToolButton(toast);
-    closeBtn->setText(QStringLiteral("✕"));
+    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), false, 14));
+    closeBtn->setIconSize(QSize(14, 14));
+    closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     closeBtn->setFixedSize(26, 26);
     closeBtn->setStyleSheet(QStringLiteral(
         "QToolButton { background: transparent; color: #8E8E93; border: none; border-radius: 13px; font-size: 12px; }"
@@ -518,7 +521,9 @@ MCanvasPopupDialog::MCanvasPopupDialog(const QString &title,
 
     auto *closeBtn = new QToolButton(m_dragHeader);
     closeBtn->setObjectName(QStringLiteral("mcanvasWinCloseBtn"));
-    closeBtn->setText(QStringLiteral("✕"));
+    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight, 16));
+    closeBtn->setIconSize(QSize(16, 16));
+    closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     connect(closeBtn, &QToolButton::clicked, this, &QDialog::reject);
     headerRow->addWidget(closeBtn);
     root->addWidget(m_dragHeader);
