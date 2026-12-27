@@ -1,0 +1,409 @@
+name: Build & Release mCanvas (All Platforms)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish on GitHub Releases (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+      publish_release:
+        description: "Publish artifacts to GitHub Releases page"
+        required: true
+        default: true
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  # ==========================================================================
+  # 1. ANDROID APKs (arm64-v8a, x86_64, armeabi-v7a)
+  # ==========================================================================
+  build-android:
+    name: Android APK (${{ matrix.abi }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            package_project: teams/ci-artifacts/krita-android-arm64-v8a
+          - abi: x86_64
+            package_project: teams/ci-artifacts/krita-android-x86_64
+          - abi: armeabi-v7a
+            package_project: teams/ci-artifacts/krita-android-armeabi-v7a
+
+    env:
+      KDECI_ANDROID_ABI: ${{ matrix.abi }}
+      KDECI_PACKAGE_PROJECT: ${{ matrix.package_project }}
+      KDECI_BUILD_TYPE: Release
+      KDECI_GITLAB_SERVER: https://invent.kde.org/
+      KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
+      KDECI_SKIP_ECM_ANDROID_TOOLCHAIN: "True"
+      KDECI_CACHE_PATH: /tmp/kdeci-android-cache
+      KDECI_CC_CACHE: /tmp/kdeci-android-ccache
+      KDECI_WORKDIR_PATH: /tmp/mcanvas-android-wd
+      KRITACI_ANDROID_PACKAGE_TYPE: debug
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          mkdir -p "${KDECI_CACHE_PATH}" "${KDECI_CC_CACHE}" "${KDECI_WORKDIR_PATH}"
+          df -h
+
+      - name: Checkout mCanvas
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install build tools & Android SDK/NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake ccache python3-venv python3-pip extra-cmake-modules gettext
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.3.13750724"
+          echo "KDECI_ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          echo "KDECI_ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - name: Fetch KDE Krita Android dependency tooling
+        working-directory: krita
+        run: |
+          git clone --depth=1 -b master https://invent.kde.org/packaging/krita-deps-management.git
+          git clone --depth=1 https://invent.kde.org/packaging/krita-ci-utilities.git krita-deps-management/ci-utilities
+          python3 -m venv venv
+          . venv/bin/activate
+          pip install --upgrade pip
+          pip install -r krita-deps-management/requirements.txt
+
+      - name: Build mCanvas for Android (${{ matrix.abi }})
+        working-directory: krita
+        env:
+          KDECI_REPO_METADATA_PATH: ${{ github.workspace }}/krita/krita-deps-management/repo-metadata
+          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/krita/krita-deps-management/tools/android-toolchain-krita.cmake
+          KDECI_EXTRA_CMAKE_ARGS: "-DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF -DKRITA_DEVS=OFF"
+        run: |
+          . venv/bin/activate
+          unset VIRTUAL_ENV
+          git config --global --add safe.directory "${{ github.workspace }}"
+          python3 -u krita-deps-management/tools/replace-branch-in-seed-file.py \
+            krita-deps-management/latest/krita-deps.yml -p -o branch-corrected-deps.yml -d master
+          python3 -u krita-deps-management/tools/generate-deps-file.py \
+            -s branch-corrected-deps.yml -o .kde-ci.yml
+          python3 -u krita-deps-management/ci-utilities/run-ci-build.py \
+            --project krita \
+            --branch main \
+            --platform "Android/${KDECI_ANDROID_ABI}/Qt5/Shared" \
+            --only-build \
+            --skip-publishing
+
+      - name: Package mCanvas APK (${{ matrix.abi }})
+        working-directory: krita
+        run: |
+          . venv/bin/activate
+          unset VIRTUAL_ENV
+          export CI_COMMIT_SHORT_SHA="${GITHUB_SHA:0:7}"
+          python3 -u build-tools/ci-scripts/build-android-package.py
+          mkdir -p "${{ github.workspace }}/_release_out"
+          REL_TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          APK_SRC=$(ls "${KDECI_WORKDIR_PATH}/krita/_packaging/"*.apk | head -n 1)
+          cp -v "${APK_SRC}" "${{ github.workspace }}/_release_out/mCanvas-android-${{ matrix.abi }}-${REL_TAG}.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mCanvas-android-${{ matrix.abi }}
+          path: _release_out/*.apk
+          retention-days: 30
+
+  # ==========================================================================
+  # 2. LINUX x86_64 AppImage (Qt6)
+  # ==========================================================================
+  build-linux:
+    name: Linux x86_64 AppImage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      KDECI_BUILD_TYPE: Release
+      KDECI_GITLAB_SERVER: https://invent.kde.org/
+      KDECI_PACKAGE_PROJECT: teams/ci-artifacts/krita-appimage
+      KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
+      KDECI_CACHE_PATH: /tmp/kdeci-linux-cache
+      KDECI_CC_CACHE: /tmp/kdeci-linux-ccache
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          mkdir -p "${KDECI_CACHE_PATH}" "${KDECI_CC_CACHE}"
+          df -h
+
+      - name: Checkout mCanvas
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake ccache python3-venv python3-pip extra-cmake-modules gettext \
+            libgl1-mesa-dev libxi-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev desktop-file-utils file
+
+      - name: Fetch KDE Krita Linux Qt6 dependency tooling
+        working-directory: krita
+        run: |
+          git clone --depth=1 -b transition.now/qt6 https://invent.kde.org/packaging/krita-deps-management.git
+          git clone --depth=1 https://invent.kde.org/packaging/krita-ci-utilities.git krita-deps-management/ci-utilities
+          python3 -m venv venv
+          . venv/bin/activate
+          pip install --upgrade pip
+          pip install -r krita-deps-management/requirements.txt
+
+      - name: Build mCanvas for Linux (Qt6)
+        working-directory: krita
+        env:
+          KDECI_REPO_METADATA_PATH: ${{ github.workspace }}/krita/krita-deps-management/repo-metadata
+          KDECI_EXTRA_CMAKE_ARGS: "-DBUILD_WITH_QT6=ON -DALLOW_UNSTABLE=QT6 -DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF -DKRITA_DEVS=OFF"
+        run: |
+          . venv/bin/activate
+          unset VIRTUAL_ENV
+          git config --global --add safe.directory "${{ github.workspace }}"
+          python3 -u krita-deps-management/tools/replace-branch-in-seed-file.py \
+            krita-deps-management/latest/krita-deps.yml -p -o branch-corrected-deps.yml -d transition.now/qt6
+          python3 -u krita-deps-management/tools/generate-deps-file.py \
+            -s branch-corrected-deps.yml -o .kde-ci.yml
+          python3 -u krita-deps-management/ci-utilities/run-ci-build.py \
+            --project krita \
+            --branch main \
+            --platform Linux/Qt6/Shared \
+            --only-build \
+            --skip-publishing
+
+      - name: Package Linux AppImage
+        working-directory: krita
+        run: |
+          . venv/bin/activate
+          unset VIRTUAL_ENV
+          python3 -u build-tools/ci-scripts/build-appimage.py
+          mkdir -p "${{ github.workspace }}/_release_out"
+          REL_TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          APPIMG_SRC=$(ls _packaging/*.appimage _packaging/*.AppImage 2>/dev/null | head -n 1)
+          cp -v "${APPIMG_SRC}" "${{ github.workspace }}/_release_out/mCanvas-linux-x86_64-${REL_TAG}.AppImage"
+          chmod +x "${{ github.workspace }}/_release_out/mCanvas-linux-x86_64-${REL_TAG}.AppImage"
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mCanvas-linux-x86_64
+          path: _release_out/*.AppImage
+          retention-days: 30
+
+  # ==========================================================================
+  # 3. WINDOWS x64 Portable ZIP
+  # ==========================================================================
+  build-windows:
+    name: Windows x64 Portable
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      KDECI_BUILD_TYPE: Release
+      KDECI_GITLAB_SERVER: https://invent.kde.org/
+      KDECI_PACKAGE_PROJECT: teams/ci-artifacts/krita-windows
+      KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
+      KDECI_CACHE_PATH: C:\kdeci-win-cache
+      KDECI_CC_CACHE: C:\kdeci-win-ccache
+      KRITACI_SKIP_DEBUG_PACKAGE: "True"
+      KRITACI_BUILD_INSTALLERS: "False"
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Prepare cache directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:KDECI_CACHE_PATH, $env:KDECI_CC_CACHE | Out-Null
+
+      - name: Checkout mCanvas
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch KDE Krita Windows dependency tooling
+        working-directory: krita
+        shell: pwsh
+        run: |
+          git clone --depth=1 -b master https://invent.kde.org/packaging/krita-deps-management.git
+          git clone --depth=1 https://invent.kde.org/packaging/krita-ci-utilities.git krita-deps-management/ci-utilities
+          python -m venv venv
+          .\venv\Scripts\Activate.ps1
+          pip install --upgrade pip
+          pip install -r krita-deps-management/requirements.txt
+          pip install -r build-tools/ci-scripts/requirements-windows.txt
+
+      - name: Build mCanvas for Windows x64
+        working-directory: krita
+        shell: pwsh
+        env:
+          KDECI_REPO_METADATA_PATH: ${{ github.workspace }}\krita\krita-deps-management\repo-metadata
+          KDECI_EXTRA_CMAKE_ARGS: "-DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF -DKRITA_DEVS=OFF"
+        run: |
+          .\venv\Scripts\Activate.ps1
+          git config --global --add safe.directory "${{ github.workspace }}"
+          python -u krita-deps-management/tools/replace-branch-in-seed-file.py krita-deps-management/latest/krita-deps.yml -p -o branch-corrected-deps.yml -d master
+          python -u krita-deps-management/tools/generate-deps-file.py -s branch-corrected-deps.yml -o .kde-ci.yml
+          python -u krita-deps-management/ci-utilities/run-ci-build.py --project krita --branch main --platform Windows/Qt5/Shared --only-build --skip-publishing
+
+      - name: Package Windows Portable ZIP
+        working-directory: krita
+        shell: pwsh
+        run: |
+          .\venv\Scripts\Activate.ps1
+          $env:CI_COMMIT_SHORT_SHA = "${{ github.sha }}".Substring(0, 7)
+          python -u build-tools/ci-scripts/build-windows-package.py
+          $outDir = "${{ github.workspace }}\_release_out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $relTag = "${{ github.event.inputs.release_tag || github.ref_name }}"
+          $zipFile = Get-ChildItem -Filter "*.zip" | Select-Object -First 1
+          Copy-Item $zipFile.FullName "$outDir\mCanvas-windows-x64-$relTag.zip" -Verbose
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mCanvas-windows-x64
+          path: _release_out/*.zip
+          retention-days: 30
+
+  # ==========================================================================
+  # 4. macOS DMG
+  # ==========================================================================
+  build-macos:
+    name: macOS DMG
+    runs-on: macos-14
+    timeout-minutes: 150
+    env:
+      KDECI_BUILD_TYPE: Release
+      KDECI_GITLAB_SERVER: https://invent.kde.org/
+      KDECI_PACKAGE_PROJECT: teams/ci-artifacts/krita-macos
+      KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD: "False"
+      KDECI_CACHE_PATH: /tmp/kdeci-macos-cache
+      KDECI_CC_CACHE: /tmp/kdeci-macos-ccache
+      KDECI_ONLY_BUILD: "True"
+      MACOSX_DEPLOYMENT_TARGET: "12"
+      QMAKE_MACOSX_DEPLOYMENT_TARGET: "12"
+
+    steps:
+      - name: Prepare cache directories
+        run: mkdir -p "${KDECI_CACHE_PATH}" "${KDECI_CC_CACHE}"
+
+      - name: Checkout mCanvas
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch KDE Krita macOS dependency tooling
+        working-directory: krita
+        run: |
+          git clone --depth=1 -b master https://invent.kde.org/packaging/krita-deps-management.git
+          git clone --depth=1 https://invent.kde.org/packaging/krita-ci-utilities.git krita-deps-management/ci-utilities
+          python3 -m venv venv
+          . venv/bin/activate
+          unset VIRTUAL_ENV
+          pip install --upgrade pip
+          pip install -r krita-deps-management/requirements.txt
+          python3 -u krita-deps-management/tools/download-macos-tools.py
+
+      - name: Build mCanvas for macOS
+        working-directory: krita
+        env:
+          KDECI_REPO_METADATA_PATH: ${{ github.workspace }}/krita/krita-deps-management/repo-metadata
+          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/krita/krita-deps-management/tools/macos-toolchain-krita.cmake
+          KDECI_EXTRA_CMAKE_ARGS: "-DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF -DKRITA_DEVS=OFF"
+        run: |
+          . venv/bin/activate
+          unset VIRTUAL_ENV
+          source _krita-tools/activate
+          git config --global --add safe.directory "${{ github.workspace }}"
+          python3 -u krita-deps-management/tools/replace-branch-in-seed-file.py \
+            krita-deps-management/latest/krita-deps.yml -p -o branch-corrected-deps.yml -d master
+          python3 -u krita-deps-management/tools/generate-deps-file.py \
+            -s branch-corrected-deps.yml -o .kde-ci.yml
+          python3 -u krita-deps-management/ci-utilities/run-ci-build.py \
+            --project krita \
+            --branch main \
+            --platform MacOS/Qt5/Shared \
+            --only-build \
+            --skip-publishing
+
+      - name: Package macOS DMG
+        working-directory: krita
+        run: |
+          . venv/bin/activate
+          unset VIRTUAL_ENV
+          source _krita-tools/activate
+          mkdir -p _dmg _packaging "${{ github.workspace }}/_release_out"
+          python3 -u packaging/macos/macos-deploy.py --install-dir ./_install --output-dir "${PWD}/_dmg" --krita-source ./
+          python3 -u packaging/macos/macos-apptodmg.py _dmg/*.app --media-path ./packaging/macos/
+          REL_TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          DMG_SRC=$(ls _packaging/*.dmg | head -n 1)
+          cp -v "${DMG_SRC}" "${{ github.workspace }}/_release_out/mCanvas-macos-${REL_TAG}.dmg"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mCanvas-macos
+          path: _release_out/*.dmg
+          retention-days: 30
+
+  # ==========================================================================
+  # 5. PUBLISH ALL SUCCEEDING PLATFORMS TO GITHUB RELEASES
+  # ==========================================================================
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true')
+    needs: [build-android, build-linux, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List built release packages
+        id: check_files
+        run: |
+          ls -lh release-assets/ || true
+          COUNT=$(find release-assets -maxdepth 2 -type f \( -name "*.apk" -o -name "*.AppImage" -o -name "*.zip" -o -name "*.exe" -o -name "*.dmg" \) | wc -l)
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+          if [ "${COUNT}" -eq 0 ]; then
+            echo "No platform packages were produced."
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: "mCanvas ${{ github.event.inputs.release_tag || github.ref_name }}"
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release-assets/*.apk
+            release-assets/*.AppImage
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.dmg

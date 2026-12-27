@@ -84,7 +84,7 @@ AssetCandidate pickBestAssetForCurrentPlatform(const QJsonArray &assets)
     if (universal.url.isValid()) return universal;
     return findMatching({}, QStringLiteral(".apk"));
 #elif defined(Q_OS_WIN)
-    for (const QString &suf : {QStringLiteral(".exe"), QStringLiteral(".msix"), QStringLiteral(".msi")}) {
+    for (const QString &suf : {QStringLiteral(".exe"), QStringLiteral(".msix"), QStringLiteral(".msi"), QStringLiteral(".zip")}) {
         AssetCandidate hit = findMatching({}, suf);
         if (hit.url.isValid()) return hit;
     }

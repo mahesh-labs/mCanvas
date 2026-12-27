@@ -88,13 +88,15 @@ for ABI in "${ABIS[@]}"; do
     export KDECI_REPO_METADATA_PATH="${TOOLS_DIR}/krita-deps-management/repo-metadata"
     export KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD="False"
     export KDECI_SKIP_ECM_ANDROID_TOOLCHAIN="True"
+    export KDECI_CACHE_PATH="${WORK_ROOT}/${ABI}/cache"
+    export KDECI_CC_CACHE="${WORK_ROOT}/${ABI}/ccache"
     export KDECI_WORKDIR_PATH="${WORK_ROOT}/${ABI}"
     export CMAKE_TOOLCHAIN_FILE="${TOOLS_DIR}/krita-deps-management/tools/android-toolchain-krita.cmake"
     export KDECI_EXTRA_CMAKE_ARGS="-DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF -DKRITA_DEVS=OFF"
     export KRITACI_ANDROID_PACKAGE_TYPE="${PACKAGE_TYPE}"
     export CI_COMMIT_SHORT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short HEAD)"
 
-    mkdir -p "${KDECI_WORKDIR_PATH}"
+    mkdir -p "${KDECI_WORKDIR_PATH}" "${KDECI_CACHE_PATH}" "${KDECI_CC_CACHE}"
 
     (
         cd "${KRITA_SRC}"
