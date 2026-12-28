@@ -222,8 +222,10 @@ private:
     QFrame *m_bottomPill {nullptr};
     QToolButton *m_restoreHudBtn {nullptr};
 
-    // Dedicated Bottom Animation Drawer (Timeline <-> Curves switch, active layer row)
+    // Dedicated Bottom Animation Drawer (Timeline <-> Curves switch, vertically resizable, active layer only)
     QFrame *m_timelineDrawer {nullptr};
+    QWidget *m_timelineResizeHandle {nullptr};
+    QFrame *m_timelineResizePill {nullptr};
     QHBoxLayout *m_timelineHeaderLayout {nullptr};
     QHBoxLayout *m_timelineBodyLayout {nullptr};
     QToolButton *m_timelineModeBtn {nullptr};
@@ -232,10 +234,22 @@ private:
     QLabel *m_timelineLayerBadge {nullptr};
     QComboBox *m_timelineThumbCombo {nullptr};
     int m_timelineThumbMode {0}; // 0=No, 1=Small, 2=Medium, 3=Large
+    int m_timelineDrawerHeight {220}; // Unified height preserved across Timeline <-> Curves
+    bool m_timelineResizing {false};
+    int m_timelineResizeStartY {0};
+    int m_timelineResizeStartH {220};
     bool m_animationCurvesMode {false};
     QPointer<QDockWidget> m_hostedTimelineDock;
     QPointer<QWidget> m_hostedTimelineTitleBar;
     QPointer<QWidget> m_hostedTimelineView;
+    QPointer<QWidget> m_hiddenCurvesTree;
+    QPointer<QWidget> m_curvesSplitter;
+    int m_savedCurvesSplitterHandleWidth {-1};
+    bool m_hasSavedCurvesMargins {false};
+    int m_savedCurvesMarginL {0};
+    int m_savedCurvesMarginT {0};
+    int m_savedCurvesMarginR {0};
+    int m_savedCurvesMarginB {0};
 
     // ColorDrop drag-to-fill state
     QLabel *m_colorDropBubble {nullptr};

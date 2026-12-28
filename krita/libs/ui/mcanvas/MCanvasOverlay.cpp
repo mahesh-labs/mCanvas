@@ -67,6 +67,7 @@
 #include <QRegularExpression>
 #include <QScreen>
 #include <QScrollArea>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTabletEvent>
@@ -75,6 +76,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QTouchEvent>
+#include <QTreeView>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -192,6 +194,7 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
     m_autoSaveIntervalSec = qBound(15, cfg.readEntry(QStringLiteral("AutoSaveIntervalSec"), 60), 1800);
     m_themeMode = qBound(0, cfg.readEntry(QStringLiteral("ThemeMode"), 0), 2);
     m_timelineThumbMode = qBound(0, cfg.readEntry(QStringLiteral("TimelineThumbMode"), 1), 3);
+    m_timelineDrawerHeight = qBound(128, cfg.readEntry(QStringLiteral("AnimationDrawerHeight"), 220), 900);
     m_showSnapGuides = cfg.readEntry(QStringLiteral("ShowSnapGuides"), true);
     m_menuBoxState.edge = static_cast<HudDockEdge>(qBound(0, cfg.readEntry(QStringLiteral("BoxEdge_Menu"), int(HudDockEdge::Top)), 3));
     m_menuBoxState.ratio = qBound(0.0, cfg.readEntry(QStringLiteral("BoxRatio_Menu"), 0.0), 1.0);
@@ -1009,27 +1012,49 @@ void MCanvasOverlay::buildTimelineDrawer()
     m_timelineDrawer->hide();
 
     auto *root = new QVBoxLayout(m_timelineDrawer);
-    root->setContentsMargins(10, 6, 10, 8);
+    root->setContentsMargins(10, 2, 10, 8);
     root->setSpacing(4);
+
+    // Top vertical resize handle across the drawer top border
+    m_timelineResizeHandle = new QWidget(m_timelineDrawer);
+    m_timelineResizeHandle->setFixedHeight(10);
+    m_timelineResizeHandle->setCursor(Qt::SizeVerCursor);
+    m_timelineResizeHandle->setToolTip(tr("Drag up or down to resize Animation Panel"));
+    m_timelineResizeHandle->installEventFilter(this);
+
+    auto *handleLayout = new QHBoxLayout(m_timelineResizeHandle);
+    handleLayout->setContentsMargins(0, 3, 0, 2);
+    handleLayout->setAlignment(Qt::AlignCenter);
+
+    m_timelineResizePill = new QFrame(m_timelineResizeHandle);
+    m_timelineResizePill->setFixedSize(46, 3);
+    m_timelineResizePill->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
+    m_timelineResizePill->setStyleSheet(isLight
+        ? QStringLiteral("background-color: rgba(0, 0, 0, 55); border-radius: 1px; border: none;")
+        : QStringLiteral("background-color: rgba(255, 255, 255, 70); border-radius: 1px; border: none;"));
+    handleLayout->addWidget(m_timelineResizePill);
+    root->addWidget(m_timelineResizeHandle);
 
     // Top row of Bottom Animation Drawer: [Timeline | Curves] switch + Active Layer Badge + Controls + Close
     auto *topRow = new QWidget(m_timelineDrawer);
+    topRow->setFixedHeight(34);
     auto *topLayout = new QHBoxLayout(topRow);
     topLayout->setContentsMargins(0, 0, 0, 0);
     topLayout->setSpacing(6);
 
     // Segmented switch between Animation Timeline & Animation Curves
     auto *modeSwitchFrame = new QFrame(topRow);
+    modeSwitchFrame->setFixedHeight(28);
     modeSwitchFrame->setStyleSheet(QStringLiteral(
         "QFrame { background-color: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,20); border-radius: 11px; }"));
     auto *modeSwitchLayout = new QHBoxLayout(modeSwitchFrame);
     modeSwitchLayout->setContentsMargins(2, 2, 2, 2);
     modeSwitchLayout->setSpacing(2);
 
-    const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
     const QString segBtnQss = QStringLiteral(
         "QToolButton { background: transparent; color: #AEAEB2; border: none; border-radius: 9px; "
-        "padding: 3px 9px; font-size: 11px; font-weight: 600; }"
+        "padding: 2px 9px; font-size: 11px; font-weight: 600; }"
         "QToolButton:hover { background: rgba(255,255,255,14); color: #FFFFFF; }"
         "QToolButton:checked { background: palette(highlight); color: #FFFFFF; }");
 
@@ -1067,16 +1092,18 @@ void MCanvasOverlay::buildTimelineDrawer()
 
     modeSwitchLayout->addWidget(m_timelineModeBtn);
     modeSwitchLayout->addWidget(m_curvesModeBtn);
-    topLayout->addWidget(modeSwitchFrame);
+    topLayout->addWidget(modeSwitchFrame, 0, Qt::AlignVCenter);
 
     m_timelineLayerBadge = new QLabel(tr("Active Layer"), topRow);
+    m_timelineLayerBadge->setFixedHeight(26);
     m_timelineLayerBadge->setStyleSheet(QStringLiteral(
         "background-color: rgba(59, 130, 246, 42); color: #93C5FD; "
         "border: 1px solid rgba(59, 130, 246, 85); border-radius: 10px; "
-        "padding: 3px 10px; font-size: 11px; font-weight: 600;"));
-    topLayout->addWidget(m_timelineLayerBadge);
+        "padding: 2px 10px; font-size: 11px; font-weight: 600;"));
+    topLayout->addWidget(m_timelineLayerBadge, 0, Qt::AlignVCenter);
 
     m_timelineThumbCombo = new QComboBox(topRow);
+    m_timelineThumbCombo->setFixedHeight(26);
     m_timelineThumbCombo->addItem(tr("Thumb: No"), 0);
     m_timelineThumbCombo->addItem(tr("Thumb: Small"), 1);
     m_timelineThumbCombo->addItem(tr("Thumb: Medium"), 2);
@@ -1086,34 +1113,43 @@ void MCanvasOverlay::buildTimelineDrawer()
     m_timelineThumbCombo->setStyleSheet(QStringLiteral(
         "QComboBox { background-color: rgba(255,255,255,12); color: #F2F2F7; "
         "border: 1px solid rgba(255,255,255,22); border-radius: 10px; "
-        "padding: 3px 10px; font-size: 11px; font-weight: 600; min-height: 18px; }"));
+        "padding: 2px 10px; font-size: 11px; font-weight: 600; min-height: 18px; }"));
     connect(m_timelineThumbCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         m_timelineThumbMode = qBound(0, idx, 3);
-        KSharedConfig::openConfig()->group(QStringLiteral("mCanvas")).writeEntry(
-            QStringLiteral("TimelineThumbMode"), m_timelineThumbMode);
+        KConfigGroup cfg = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+        cfg.writeEntry(QStringLiteral("TimelineThumbMode"), m_timelineThumbMode);
         if (m_hostedTimelineView && !m_animationCurvesMode) {
             QMetaObject::invokeMethod(m_hostedTimelineView, "setFrameThumbnailMode", Q_ARG(int, m_timelineThumbMode));
         }
+        // Only grow drawer if current height is too short for the chosen thumbnail size
+        const int minThumbH = (m_timelineThumbMode == 3) ? 226
+                            : (m_timelineThumbMode == 2) ? 186
+                            : (m_timelineThumbMode == 1) ? 156 : 128;
+        if (m_timelineDrawerHeight < minThumbH) {
+            m_timelineDrawerHeight = minThumbH;
+            cfg.writeEntry(QStringLiteral("AnimationDrawerHeight"), m_timelineDrawerHeight);
+        }
         updateGeometry();
     });
-    topLayout->addWidget(m_timelineThumbCombo);
+    topLayout->addWidget(m_timelineThumbCombo, 0, Qt::AlignVCenter);
 
     auto *controlsHost = new QWidget(topRow);
     m_timelineHeaderLayout = new QHBoxLayout(controlsHost);
     m_timelineHeaderLayout->setContentsMargins(0, 0, 0, 0);
     m_timelineHeaderLayout->setSpacing(0);
-    topLayout->addWidget(controlsHost, 1);
+    topLayout->addWidget(controlsHost, 1, Qt::AlignVCenter);
 
     m_timelineCloseBtn = new QToolButton(topRow);
     m_timelineCloseBtn->setObjectName(QStringLiteral("mcanvasPopoverHeaderBtn"));
     m_timelineCloseBtn->setProperty("mcanvasIconKey", QStringLiteral("close"));
     m_timelineCloseBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 16));
     m_timelineCloseBtn->setIconSize(QSize(16, 16));
+    m_timelineCloseBtn->setFixedSize(28, 28);
     m_timelineCloseBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     m_timelineCloseBtn->setCursor(Qt::PointingHandCursor);
     m_timelineCloseBtn->setToolTip(tr("Close Animation Drawer"));
     connect(m_timelineCloseBtn, &QToolButton::clicked, this, &MCanvasOverlay::closeTimelineDrawer);
-    topLayout->addWidget(m_timelineCloseBtn);
+    topLayout->addWidget(m_timelineCloseBtn, 0, Qt::AlignVCenter);
 
     root->addWidget(topRow);
 
@@ -1193,6 +1229,23 @@ void MCanvasOverlay::openTimelineInBottomDrawer(QDockWidget *timelineDock, bool 
         // Activate single active-layer row mode + saved thumbnail view mode on Timeline
         QMetaObject::invokeMethod(framesView, "setSingleActiveLayerMode", Q_ARG(bool, true));
         QMetaObject::invokeMethod(framesView, "setFrameThumbnailMode", Q_ARG(int, m_timelineThumbMode));
+    } else {
+        // In Curves mode, hide the left layer/channel tree since mCanvas edits only the active layer
+        if (QTreeView *tree = framesView->findChild<QTreeView *>()) {
+            tree->hide();
+            m_hiddenCurvesTree = tree;
+        }
+        if (QSplitter *splitter = framesView->findChild<QSplitter *>()) {
+            m_savedCurvesSplitterHandleWidth = splitter->handleWidth();
+            splitter->setHandleWidth(0);
+            m_curvesSplitter = splitter;
+        }
+        if (QLayout *lay = framesView->layout()) {
+            lay->getContentsMargins(&m_savedCurvesMarginL, &m_savedCurvesMarginT,
+                                    &m_savedCurvesMarginR, &m_savedCurvesMarginB);
+            m_hasSavedCurvesMargins = true;
+            lay->setContentsMargins(0, 0, 0, 0);
+        }
     }
 
     updateTimelineActiveLayerLabel();
@@ -1208,6 +1261,24 @@ void MCanvasOverlay::closeTimelineDrawer()
         if (!m_animationCurvesMode) {
             QMetaObject::invokeMethod(m_hostedTimelineView, "setFrameThumbnailMode", Q_ARG(int, 0));
             QMetaObject::invokeMethod(m_hostedTimelineView, "setSingleActiveLayerMode", Q_ARG(bool, false));
+        } else {
+            if (m_hiddenCurvesTree) {
+                m_hiddenCurvesTree->show();
+                m_hiddenCurvesTree = nullptr;
+            }
+            if (auto *splitter = qobject_cast<QSplitter *>(m_curvesSplitter.data())) {
+                if (m_savedCurvesSplitterHandleWidth >= 0) {
+                    splitter->setHandleWidth(m_savedCurvesSplitterHandleWidth);
+                }
+            }
+            m_curvesSplitter = nullptr;
+            m_savedCurvesSplitterHandleWidth = -1;
+            if (m_hasSavedCurvesMargins && m_hostedTimelineView->layout()) {
+                m_hostedTimelineView->layout()->setContentsMargins(
+                    m_savedCurvesMarginL, m_savedCurvesMarginT,
+                    m_savedCurvesMarginR, m_savedCurvesMarginB);
+            }
+            m_hasSavedCurvesMargins = false;
         }
         m_timelineBodyLayout->removeWidget(m_hostedTimelineView);
         if (m_hostedTimelineDock) {
@@ -1354,8 +1425,14 @@ void MCanvasOverlay::reloadCustomStyleSettings()
         m_timelineLayerBadge->setStyleSheet(QStringLiteral(
             "background-color: rgba(%1, 44); color: %2; "
             "border: 1px solid rgba(%1, 95); border-radius: 10px; "
-            "padding: 3px 10px; font-size: 11px; font-weight: 600;")
+            "padding: 2px 10px; font-size: 11px; font-weight: 600;")
             .arg(rgb, accent.lighter(140).name()));
+    }
+    if (m_timelineResizePill) {
+        const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
+        m_timelineResizePill->setStyleSheet(isLight
+            ? QStringLiteral("background-color: rgba(0, 0, 0, 55); border-radius: 1px; border: none;")
+            : QStringLiteral("background-color: rgba(255, 255, 255, 70); border-radius: 1px; border: none;"));
     }
 
     refreshAllButtonIcons();
@@ -1921,20 +1998,11 @@ void MCanvasOverlay::updateGeometry()
     m_winControlsPill->move(qMax(margin, w - m_winControlsPill->width() - margin), margin);
 #endif
 
-    // 2. Bottom Animation Drawer (Timeline or Curves) spans the full bottom edge when open
+    // 2. Bottom Animation Drawer (Timeline & Curves share the exact same resizable height)
     if (m_timelineDrawer->isVisible()) {
-        int desiredH = 136;
-        if (m_animationCurvesMode) {
-            desiredH = 248;
-        } else if (m_timelineThumbMode == 1) {
-            desiredH = 156;
-        } else if (m_timelineThumbMode == 2) {
-            desiredH = 186;
-        } else if (m_timelineThumbMode == 3) {
-            desiredH = 226;
-        }
-        const double maxRatio = m_animationCurvesMode ? 0.44 : 0.36;
-        const int drawerH = qMin(desiredH, qMax(128, int(h * maxRatio)));
+        const int minH = 128;
+        const int maxH = qMax(minH, int(h * 0.72));
+        const int drawerH = qBound(minH, m_timelineDrawerHeight, maxH);
         const int drawerW = qMax(300, w - 2 * margin);
         m_timelineDrawer->setGeometry(margin, h - drawerH - margin, drawerW, drawerH);
         m_timelineDrawer->raise();
@@ -2517,6 +2585,32 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
         }
     }
 #endif
+
+    // ===== Vertical Drag Resize for Bottom Animation Drawer (Timeline & Curves) =====
+    if (m_timelineResizing) {
+        if (event->type() == QEvent::MouseMove) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            const int dy = m_timelineResizeStartY - MCanvasCompat::eventGlobalPos(me).y();
+            const int minH = 128;
+            const int maxH = qMax(minH, int(m_mainWindow->height() * 0.72));
+            m_timelineDrawerHeight = qBound(minH, m_timelineResizeStartH + dy, maxH);
+            updateGeometry();
+            return true;
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            m_timelineResizing = false;
+            KSharedConfig::openConfig()->group(QStringLiteral("mCanvas")).writeEntry(
+                QStringLiteral("AnimationDrawerHeight"), m_timelineDrawerHeight);
+            return true;
+        }
+    } else if (watched == m_timelineResizeHandle && event->type() == QEvent::MouseButtonPress) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton && m_timelineDrawer && m_timelineDrawer->isVisible()) {
+            m_timelineResizing = true;
+            m_timelineResizeStartY = MCanvasCompat::eventGlobalPos(me).y();
+            m_timelineResizeStartH = m_timelineDrawer->height();
+            return true;
+        }
+    }
 
     // ===== Draggable & Snappable HUD Box Handling (MenuBox, ToolsBox, SlidersBox) =====
     auto detectHudBoxFor = [this](QObject *obj) -> HudBoxId {
