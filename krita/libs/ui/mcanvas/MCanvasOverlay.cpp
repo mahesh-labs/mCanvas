@@ -1045,24 +1045,36 @@ void MCanvasOverlay::buildTimelineDrawer()
 
     // Segmented switch between Animation Timeline & Animation Curves
     auto *modeSwitchFrame = new QFrame(topRow);
-    modeSwitchFrame->setFixedHeight(28);
-    modeSwitchFrame->setStyleSheet(QStringLiteral(
-        "QFrame { background-color: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,20); border-radius: 11px; }"));
+    modeSwitchFrame->setObjectName(QStringLiteral("mcanvasAnimModeSwitch"));
+    modeSwitchFrame->setFrameShape(QFrame::NoFrame);
+    modeSwitchFrame->setFixedHeight(30);
+    modeSwitchFrame->setStyleSheet(isLight
+        ? QStringLiteral("QFrame#mcanvasAnimModeSwitch { background-color: rgba(0,0,0,12); border: 1px solid rgba(0,0,0,22); border-radius: 14px; padding: 0px; }")
+        : QStringLiteral("QFrame#mcanvasAnimModeSwitch { background-color: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,22); border-radius: 14px; padding: 0px; }"));
     auto *modeSwitchLayout = new QHBoxLayout(modeSwitchFrame);
-    modeSwitchLayout->setContentsMargins(2, 2, 2, 2);
+    modeSwitchLayout->setContentsMargins(3, 2, 3, 2);
     modeSwitchLayout->setSpacing(2);
 
-    const QString segBtnQss = QStringLiteral(
-        "QToolButton { background: transparent; color: #AEAEB2; border: none; border-radius: 9px; "
-        "padding: 2px 9px; font-size: 11px; font-weight: 600; }"
-        "QToolButton:hover { background: rgba(255,255,255,14); color: #FFFFFF; }"
-        "QToolButton:checked { background: palette(highlight); color: #FFFFFF; }");
+    const QColor initAccent = MCanvasTheme::loadConfig().accentColor;
+    const QString initAccentHex = initAccent.isValid() ? initAccent.name() : QStringLiteral("#3B82F6");
+    const QString segBtnQss = isLight
+        ? QStringLiteral(
+              "QToolButton { background-color: transparent; color: #52525B; border: none; border-radius: 11px; "
+              "margin: 0px; min-height: 24px; max-height: 24px; padding: 0px 10px; font-size: 11px; font-weight: 600; }"
+              "QToolButton:hover { background-color: rgba(0,0,0,14); color: #18181B; }"
+              "QToolButton:checked { background-color: %1; color: #FFFFFF; }").arg(initAccentHex)
+        : QStringLiteral(
+              "QToolButton { background-color: transparent; color: #AEAEB2; border: none; border-radius: 11px; "
+              "margin: 0px; min-height: 24px; max-height: 24px; padding: 0px 10px; font-size: 11px; font-weight: 600; }"
+              "QToolButton:hover { background-color: rgba(255,255,255,16); color: #FFFFFF; }"
+              "QToolButton:checked { background-color: %1; color: #FFFFFF; }").arg(initAccentHex);
 
     m_timelineModeBtn = new QToolButton(modeSwitchFrame);
-    m_timelineModeBtn->setObjectName(QStringLiteral("mcanvasNavBtn"));
+    m_timelineModeBtn->setObjectName(QStringLiteral("mcanvasAnimModeBtn"));
+    m_timelineModeBtn->setFixedHeight(24);
     m_timelineModeBtn->setProperty("mcanvasIconKey", QStringLiteral("timeline"));
-    m_timelineModeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("timeline"), isLight, 14));
-    m_timelineModeBtn->setIconSize(QSize(14, 14));
+    m_timelineModeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("timeline"), isLight, 13));
+    m_timelineModeBtn->setIconSize(QSize(13, 13));
     m_timelineModeBtn->setText(tr("Timeline"));
     m_timelineModeBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_timelineModeBtn->setCheckable(true);
@@ -1075,10 +1087,11 @@ void MCanvasOverlay::buildTimelineDrawer()
     });
 
     m_curvesModeBtn = new QToolButton(modeSwitchFrame);
-    m_curvesModeBtn->setObjectName(QStringLiteral("mcanvasNavBtn"));
+    m_curvesModeBtn->setObjectName(QStringLiteral("mcanvasAnimModeBtn"));
+    m_curvesModeBtn->setFixedHeight(24);
     m_curvesModeBtn->setProperty("mcanvasIconKey", QStringLiteral("curves"));
-    m_curvesModeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("curves"), isLight, 14));
-    m_curvesModeBtn->setIconSize(QSize(14, 14));
+    m_curvesModeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("curves"), isLight, 13));
+    m_curvesModeBtn->setIconSize(QSize(13, 13));
     m_curvesModeBtn->setText(tr("Curves"));
     m_curvesModeBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_curvesModeBtn->setCheckable(true);
@@ -1090,20 +1103,21 @@ void MCanvasOverlay::buildTimelineDrawer()
         switchAnimationDrawerMode(true);
     });
 
-    modeSwitchLayout->addWidget(m_timelineModeBtn);
-    modeSwitchLayout->addWidget(m_curvesModeBtn);
+    modeSwitchLayout->addWidget(m_timelineModeBtn, 0, Qt::AlignVCenter);
+    modeSwitchLayout->addWidget(m_curvesModeBtn, 0, Qt::AlignVCenter);
     topLayout->addWidget(modeSwitchFrame, 0, Qt::AlignVCenter);
 
     m_timelineLayerBadge = new QLabel(tr("Active Layer"), topRow);
-    m_timelineLayerBadge->setFixedHeight(26);
+    m_timelineLayerBadge->setFixedHeight(30);
+    m_timelineLayerBadge->setAlignment(Qt::AlignCenter);
     m_timelineLayerBadge->setStyleSheet(QStringLiteral(
         "background-color: rgba(59, 130, 246, 42); color: #93C5FD; "
-        "border: 1px solid rgba(59, 130, 246, 85); border-radius: 10px; "
-        "padding: 2px 10px; font-size: 11px; font-weight: 600;"));
+        "border: 1px solid rgba(59, 130, 246, 85); border-radius: 14px; "
+        "padding: 0px 12px; font-size: 11px; font-weight: 600;"));
     topLayout->addWidget(m_timelineLayerBadge, 0, Qt::AlignVCenter);
 
     m_timelineThumbCombo = new QComboBox(topRow);
-    m_timelineThumbCombo->setFixedHeight(26);
+    m_timelineThumbCombo->setFixedHeight(30);
     m_timelineThumbCombo->addItem(tr("Thumb: No"), 0);
     m_timelineThumbCombo->addItem(tr("Thumb: Small"), 1);
     m_timelineThumbCombo->addItem(tr("Thumb: Medium"), 2);
@@ -1112,8 +1126,8 @@ void MCanvasOverlay::buildTimelineDrawer()
     m_timelineThumbCombo->setToolTip(tr("Frame Thumbnail Preview Size (No / Small / Medium / Large)"));
     m_timelineThumbCombo->setStyleSheet(QStringLiteral(
         "QComboBox { background-color: rgba(255,255,255,12); color: #F2F2F7; "
-        "border: 1px solid rgba(255,255,255,22); border-radius: 10px; "
-        "padding: 2px 10px; font-size: 11px; font-weight: 600; min-height: 18px; }"));
+        "border: 1px solid rgba(255,255,255,22); border-radius: 13px; "
+        "padding: 0px 10px; font-size: 11px; font-weight: 600; min-height: 28px; max-height: 28px; }"));
     connect(m_timelineThumbCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         m_timelineThumbMode = qBound(0, idx, 3);
         KConfigGroup cfg = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
@@ -1420,16 +1434,38 @@ void MCanvasOverlay::reloadCustomStyleSettings()
     if (m_opacitySlider) {
         m_opacitySlider->setAccentColor(accent);
     }
+    const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
     if (m_timelineLayerBadge) {
         const QString rgb = QStringLiteral("%1, %2, %3").arg(accent.red()).arg(accent.green()).arg(accent.blue());
         m_timelineLayerBadge->setStyleSheet(QStringLiteral(
             "background-color: rgba(%1, 44); color: %2; "
-            "border: 1px solid rgba(%1, 95); border-radius: 10px; "
-            "padding: 2px 10px; font-size: 11px; font-weight: 600;")
-            .arg(rgb, accent.lighter(140).name()));
+            "border: 1px solid rgba(%1, 95); border-radius: 14px; "
+            "padding: 0px 12px; font-size: 11px; font-weight: 600;")
+            .arg(rgb, isLight ? accent.darker(125).name() : accent.lighter(140).name()));
+    }
+    if (m_timelineDrawer) {
+        if (auto *sw = m_timelineDrawer->findChild<QFrame *>(QStringLiteral("mcanvasAnimModeSwitch"))) {
+            sw->setStyleSheet(isLight
+                ? QStringLiteral("QFrame#mcanvasAnimModeSwitch { background-color: rgba(0,0,0,12); border: 1px solid rgba(0,0,0,22); border-radius: 14px; padding: 0px; }")
+                : QStringLiteral("QFrame#mcanvasAnimModeSwitch { background-color: rgba(255,255,255,10); border: 1px solid rgba(255,255,255,22); border-radius: 14px; padding: 0px; }"));
+        }
+    }
+    if (m_timelineModeBtn && m_curvesModeBtn) {
+        const QString segBtnQss = isLight
+            ? QStringLiteral(
+                  "QToolButton { background-color: transparent; color: #52525B; border: none; border-radius: 11px; "
+                  "margin: 0px; min-height: 24px; max-height: 24px; padding: 0px 10px; font-size: 11px; font-weight: 600; }"
+                  "QToolButton:hover { background-color: rgba(0,0,0,14); color: #18181B; }"
+                  "QToolButton:checked { background-color: %1; color: #FFFFFF; }").arg(accent.name())
+            : QStringLiteral(
+                  "QToolButton { background-color: transparent; color: #AEAEB2; border: none; border-radius: 11px; "
+                  "margin: 0px; min-height: 24px; max-height: 24px; padding: 0px 10px; font-size: 11px; font-weight: 600; }"
+                  "QToolButton:hover { background-color: rgba(255,255,255,16); color: #FFFFFF; }"
+                  "QToolButton:checked { background-color: %1; color: #FFFFFF; }").arg(accent.name());
+        m_timelineModeBtn->setStyleSheet(segBtnQss);
+        m_curvesModeBtn->setStyleSheet(segBtnQss);
     }
     if (m_timelineResizePill) {
-        const bool isLight = (m_themeMode == MCanvasTheme::StudioLight);
         m_timelineResizePill->setStyleSheet(isLight
             ? QStringLiteral("background-color: rgba(0, 0, 0, 55); border-radius: 1px; border: none;")
             : QStringLiteral("background-color: rgba(255, 255, 255, 70); border-radius: 1px; border: none;"));
