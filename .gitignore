@@ -5,7 +5,12 @@ _install_app/
 _android_sdk/
 _android_tools/
 _android_work/
+_linux_pkg_work/
 _packaging/
+_tools/
+_win_tools/
+_win_work/
+screenshots/
 b_krita/
 i_krita/
 cache/
