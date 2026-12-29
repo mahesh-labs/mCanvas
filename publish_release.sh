@@ -61,7 +61,7 @@ Minimal, cross-platform digital painting and 2D animation studio built for deskt
 ## Highlights
 - **Minimal Studio HUD:** Icon-only floating capsules that drag & snap anywhere along any screen border with automatic horizontal/vertical orientation.
 - **Custom Appearance & Layout:** Obsidian Dark, Pure OLED Black, and Studio Light themes with configurable accent color, box curve radius, HUD opacity, and button sizes.
-- **Active-Layer Animation Studio:** Bottom Animation Drawer with one-click **Timeline ↔ Curves** switching, unified vertically resizable height, active-layer-only view, frame thumbnails (`No` / `Small` / `Medium` / `Large`), and Clip Studio–style canvas shortcuts.
+- **Active-Layer Animation Studio:** Bottom Animation Drawer with one-click **Timeline ↔ Curves** switching, unified vertically resizable height, active-layer-only view, frame thumbnails (\`No\` / \`Small\` / \`Medium\` / \`Large\`), and Clip Studio–style canvas shortcuts.
 - **Cross-Platform Vector Icons & Touch Polish:** Crisp HiDPI vector icons across desktop and Android, click/tap-outside-to-close floating panels, frameless custom window chrome, and custom Android Obsidian loading screen.
 - **Built-in Auto-Save & In-App Updates:** Automatic background saving plus built-in release update checking and notifications.
 
