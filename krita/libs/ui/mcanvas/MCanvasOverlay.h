@@ -312,6 +312,7 @@ private:
     bool m_recPaused {false};
     bool m_recLiveScreenMode {false};
     bool m_recPulseOn {true};
+    bool m_recCaptureInFlight {false};
     int m_recFrameCount {0};
     int m_recTickCounter {0};
     qint64 m_recLastUndoCount {-1};

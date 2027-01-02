@@ -110,9 +110,11 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QRunnable>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QThreadPool>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -3688,6 +3690,7 @@ void MCanvasOverlay::startStudioRecording(bool liveScreenMode)
     m_recPaused = false;
     m_recLiveScreenMode = liveScreenMode;
     m_recPulseOn = true;
+    m_recCaptureInFlight = false;
     m_recFrameCount = 0;
     m_recTickCounter = 0;
     m_recAccumulatedMs = 0;
@@ -3735,16 +3738,44 @@ void MCanvasOverlay::togglePauseStudioRecording()
 void MCanvasOverlay::stopStudioRecording()
 {
     if (!m_recActive) return;
-    // Capture one final crisp canvas frame before stopping timelapse so the finished stroke is guaranteed included
-    if (!m_recLiveScreenMode && !m_recPaused) {
-        m_recLastFrameHash.clear();
-        captureStudioRecordingFrame();
-    }
 
     m_recTimer->stop();
+    const bool wasLive = m_recLiveScreenMode;
+    const bool wasPaused = m_recPaused;
     m_recActive = false;
     m_recPaused = false;
     if (m_recPill) m_recPill->hide();
+
+    // Wait briefly for any in-flight background JPEG write to settle, then grab one crisp final frame
+    if (m_recCaptureInFlight) {
+        QThreadPool::globalInstance()->waitForDone(2000);
+        m_recCaptureInFlight = false;
+    }
+    if (!wasLive && !wasPaused && m_mainWindow && m_mainWindow->activeView() && m_mainWindow->activeView()->document()) {
+        if (KisImageSP img = m_mainWindow->activeView()->document()->image()) {
+            if (KisPaintDeviceSP proj = img->projection()) {
+                const QRect b = img->bounds();
+                QSize sz = b.size();
+                if (sz.width() > 1920 || sz.height() > 1920) sz.scale(1920, 1920, Qt::KeepAspectRatio);
+                if (!sz.isEmpty()) {
+                    QImage raw = proj->createThumbnailUncached(sz.width(), sz.height(), b);
+                    if (!raw.isNull()) {
+                        QImage outImg = raw;
+                        if (raw.hasAlphaChannel()) {
+                            outImg = QImage(raw.size(), QImage::Format_RGB32);
+                            outImg.fill(Qt::white);
+                            QPainter fp(&outImg);
+                            fp.drawImage(0, 0, raw);
+                        }
+                        const QString fname = QStringLiteral("frame_%1.jpg").arg(m_recFrameCount, 6, 10, QLatin1Char('0'));
+                        if (outImg.save(QDir(m_recSessionDir).filePath(fname), "JPEG", 90)) {
+                            ++m_recFrameCount;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     const QString finishedDir = m_recSessionDir;
     const int frames = m_recFrameCount;
@@ -3755,6 +3786,22 @@ void MCanvasOverlay::stopStudioRecording()
     }
     exportSocialTimelapse(finishedDir);
 }
+
+namespace {
+class MCanvasRecCaptureTask : public QRunnable
+{
+public:
+    std::function<void()> fn;
+    explicit MCanvasRecCaptureTask(std::function<void()> f) : fn(std::move(f))
+    {
+        setAutoDelete(true);
+    }
+    void run() override
+    {
+        if (fn) fn();
+    }
+};
+} // namespace
 
 void MCanvasOverlay::captureStudioRecordingFrame()
 {
@@ -3783,84 +3830,95 @@ void MCanvasOverlay::captureStudioRecordingFrame()
                    ? tr("SCREEN  %1").arg(timeStr)
                    : tr("TIMELAPSE  %1  (%2f)").arg(timeStr).arg(m_recFrameCount)));
     }
-    if (m_recPaused) return;
+    if (m_recPaused || m_recCaptureInFlight) return;
 
-    QImage frameImg;
+    const QString sessionDir = m_recSessionDir;
+    const int frameIdx = m_recFrameCount;
+    const QByteArray prevHash = m_recLastFrameHash;
+    QPointer<MCanvasOverlay> self(this);
+
     if (m_recLiveScreenMode) {
         const QPixmap pm = m_mainWindow->grab();
         if (pm.isNull()) return;
-        frameImg = pm.toImage();
-        if (frameImg.width() > 1920 || frameImg.height() > 1080) {
-            frameImg = frameImg.scaled(1920, 1080, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-    } else {
-        if (!m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) return;
-        KisDocument *doc = m_mainWindow->activeView()->document();
-        KisImageSP img = doc->image();
-        if (!img || !img->projection()) return;
-
-        // Safe non-blocking snapshot even while drawing continuous strokes (same pattern as Krita's native Recorder):
-        // immediateLockForReadOnly() -> rough clone -> immediate unlock!
-        img->immediateLockForReadOnly();
-        KisPaintDeviceSP snapDev = new KisPaintDevice(img->colorSpace());
-        snapDev->makeCloneFromRough(img->projection(), img->bounds());
-        const QRect imgBounds = img->bounds();
-        img->unlock();
-
-        QImage raw = snapDev->convertToQImage(nullptr, imgBounds);
-        if (raw.isNull()) return;
-
-        // Fast change detection: hash a tiny 48x48 preview thumbnail to skip identical idle frames!
-        const QImage thumb = raw.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
-                                 .convertToFormat(QImage::Format_RGB32);
-        const QByteArray hash = QCryptographicHash::hash(
-            QByteArray(reinterpret_cast<const char *>(thumb.constBits()), thumb.sizeInBytes()),
-            QCryptographicHash::Md5);
-        if (hash == m_recLastFrameHash && m_recFrameCount > 0) {
-            return;
-        }
-        m_recLastFrameHash = hash;
-
-        if (raw.width() > 1920 || raw.height() > 1920) {
-            raw = raw.scaled(1920, 1920, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-        // Flatten alpha onto crisp white before JPEG encoding so transparent canvases never turn black
-        if (raw.hasAlphaChannel()) {
-            frameImg = QImage(raw.size(), QImage::Format_RGB32);
-            frameImg.fill(Qt::white);
-            QPainter fp(&frameImg);
-            fp.drawImage(0, 0, raw);
-        } else {
-            frameImg = raw;
-        }
+        QImage grabbed = pm.toImage();
+        m_recCaptureInFlight = true;
+        QThreadPool::globalInstance()->start(new MCanvasRecCaptureTask([self, grabbed, sessionDir, frameIdx]() mutable {
+            if (grabbed.width() > 1920 || grabbed.height() > 1080) {
+                grabbed = grabbed.scaled(1920, 1080, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+            const QString fname = QStringLiteral("frame_%1.jpg").arg(frameIdx, 6, 10, QLatin1Char('0'));
+            const bool saved = grabbed.save(QDir(sessionDir).filePath(fname), "JPEG", 88);
+            QMetaObject::invokeMethod(self.data(), [self, saved]() {
+                if (!self) return;
+                if (saved) ++self->m_recFrameCount;
+                self->m_recCaptureInFlight = false;
+            }, Qt::QueuedConnection);
+        }));
+        return;
     }
 
-    const QString fname = QStringLiteral("frame_%1.jpg").arg(m_recFrameCount, 6, 10, QLatin1Char('0'));
-    const QString outPath = QDir(m_recSessionDir).filePath(fname);
-    if (frameImg.save(outPath, "JPEG", 90)) {
-        ++m_recFrameCount;
+    // Canvas Timelapse mode: zero-lock background tile snapshot!
+    // Never calls immediateLockForReadOnly() / requestStrokeEnd(), so brush strokes stay 100% uninterrupted
+    // and Krita's "Waiting for image operation to complete..." modal never pops up.
+    if (!m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) return;
+    KisDocument *doc = m_mainWindow->activeView()->document();
+    KisImageSP img = doc->image();
+    if (!img || !img->projection()) return;
+
+    KisPaintDeviceSP proj = img->projection();
+    const QRect imgBounds = img->bounds();
+    QSize targetSz = imgBounds.size();
+    if (targetSz.width() > 1920 || targetSz.height() > 1920) {
+        targetSz.scale(1920, 1920, Qt::KeepAspectRatio);
     }
+    if (targetSz.isEmpty()) return;
+
+    m_recCaptureInFlight = true;
+    QThreadPool::globalInstance()->start(new MCanvasRecCaptureTask(
+        [self, proj, imgBounds, targetSz, sessionDir, frameIdx, prevHash]() mutable {
+            QImage raw = proj->createThumbnailUncached(targetSz.width(), targetSz.height(), imgBounds);
+            bool saved = false;
+            QByteArray newHash = prevHash;
+            if (!raw.isNull()) {
+                const QImage thumb = raw.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                                         .convertToFormat(QImage::Format_RGB32);
+                const QByteArray hash = QCryptographicHash::hash(
+                    QByteArray(reinterpret_cast<const char *>(thumb.constBits()), thumb.sizeInBytes()),
+                    QCryptographicHash::Md5);
+                if (hash != prevHash || frameIdx == 0) {
+                    newHash = hash;
+                    QImage outImg = raw;
+                    if (raw.hasAlphaChannel()) {
+                        outImg = QImage(raw.size(), QImage::Format_RGB32);
+                        outImg.fill(Qt::white);
+                        QPainter fp(&outImg);
+                        fp.drawImage(0, 0, raw);
+                    }
+                    const QString fname = QStringLiteral("frame_%1.jpg").arg(frameIdx, 6, 10, QLatin1Char('0'));
+                    saved = outImg.save(QDir(sessionDir).filePath(fname), "JPEG", 90);
+                }
+            }
+            QMetaObject::invokeMethod(self.data(), [self, saved, newHash]() {
+                if (!self) return;
+                if (saved) {
+                    self->m_recLastFrameHash = newHash;
+                    ++self->m_recFrameCount;
+                }
+                self->m_recCaptureInFlight = false;
+            }, Qt::QueuedConnection);
+        }));
 }
 
 void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
 {
     closePopover();
 
-    // If user clicked "Export Recorded Timelapse" while still recording, flush & stop cleanly first!
-    QString effectivePreselected = preselectedDir.trimmed();
+    // If user clicked "Export Recorded Timelapse" while still recording, stop & flush cleanly first!
     if (m_recActive) {
-        if (!m_recLiveScreenMode && !m_recPaused) {
-            m_recLastFrameHash.clear();
-            captureStudioRecordingFrame();
-        }
-        m_recTimer->stop();
-        m_recActive = false;
-        m_recPaused = false;
-        if (m_recPill) m_recPill->hide();
-        if (effectivePreselected.isEmpty() && !m_recSessionDir.isEmpty()) {
-            effectivePreselected = m_recSessionDir;
-        }
+        stopStudioRecording();
+        return;
     }
+    const QString effectivePreselected = preselectedDir.trimmed();
 
     const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
     if (ffmpeg.isEmpty()) {
