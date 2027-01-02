@@ -79,6 +79,7 @@
 #include <QRegularExpression>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -2027,18 +2028,30 @@ void MCanvasOverlay::hideLegacyDesktopChrome()
     }
     // Hide legacy QMdiArea document tab bar (top black strip) and canvas scrollbars (bottom/side black strip)
     // since mCanvas has its own document switcher pill and touch/Space+drag pan!
+    struct MCanvasMdiViewportHelper : public QMdiArea {
+        using QMdiArea::setViewportMargins;
+    };
     const QList<QMdiArea *> mdis = m_mainWindow->findChildren<QMdiArea *>();
     for (QMdiArea *mdi : mdis) {
         if (!mdi) continue;
         mdi->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         mdi->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        mdi->setContentsMargins(0, 0, 0, 0);
+        if (!mdi->property("mcanvasFiltered").toBool()) {
+            mdi->setProperty("mcanvasFiltered", true);
+            mdi->installEventFilter(this);
+        }
         const QList<QTabBar *> bars = mdi->findChildren<QTabBar *>(QString(), Qt::FindDirectChildrenOnly);
         for (QTabBar *tb : bars) {
             if (tb) {
-                tb->setMaximumHeight(0);
+                tb->setStyleSheet(QStringLiteral(
+                    "QTabBar { max-height: 0px; min-height: 0px; border: none; padding: 0px; margin: 0px; }"
+                    "QTabBar::tab { height: 0px; max-height: 0px; min-height: 0px; padding: 0px; margin: 0px; border: none; }"));
+                tb->setFixedHeight(0);
                 tb->hide();
             }
         }
+        static_cast<MCanvasMdiViewportHelper *>(mdi)->setViewportMargins(0, 0, 0, 0);
     }
     const QList<QAbstractScrollArea *> scrollAreas = m_mainWindow->findChildren<QAbstractScrollArea *>();
     for (QAbstractScrollArea *sa : scrollAreas) {
@@ -2047,6 +2060,18 @@ void MCanvasOverlay::hideLegacyDesktopChrome()
         if (cls.contains(QStringLiteral("CanvasController"), Qt::CaseInsensitive)) {
             sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
             sa->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            if (QScrollBar *hb = sa->horizontalScrollBar()) {
+                hb->setMaximumHeight(0);
+                hb->hide();
+            }
+            if (QScrollBar *vb = sa->verticalScrollBar()) {
+                vb->setMaximumWidth(0);
+                vb->hide();
+            }
+            if (!sa->property("mcanvasCanvasFiltered").toBool()) {
+                sa->setProperty("mcanvasCanvasFiltered", true);
+                sa->installEventFilter(this);
+            }
         }
     }
 }
@@ -2065,16 +2090,27 @@ void MCanvasOverlay::restoreClassicDesktopChrome()
         const QList<QTabBar *> bars = mdi->findChildren<QTabBar *>(QString(), Qt::FindDirectChildrenOnly);
         for (QTabBar *tb : bars) {
             if (tb) {
+                tb->setStyleSheet(QString());
+                tb->setMinimumHeight(0);
                 tb->setMaximumHeight(QWIDGETSIZE_MAX);
                 tb->show();
             }
         }
+        // Trigger QMdiArea to recompute normal tabbar viewport margins
+        mdi->setTabPosition(QTabWidget::South);
+        mdi->setTabPosition(QTabWidget::North);
     }
     const QList<QAbstractScrollArea *> scrollAreas = m_mainWindow->findChildren<QAbstractScrollArea *>();
     for (QAbstractScrollArea *sa : scrollAreas) {
         if (!sa) continue;
         const QString cls = QString::fromLatin1(sa->metaObject()->className());
         if (cls.contains(QStringLiteral("CanvasController"), Qt::CaseInsensitive)) {
+            if (QScrollBar *hb = sa->horizontalScrollBar()) {
+                hb->setMaximumHeight(QWIDGETSIZE_MAX);
+            }
+            if (QScrollBar *vb = sa->verticalScrollBar()) {
+                vb->setMaximumWidth(QWIDGETSIZE_MAX);
+            }
             sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
             sa->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         }
@@ -2301,6 +2337,9 @@ void MCanvasOverlay::onActiveViewChanged()
     syncBrushAndUndoState();
     updateColorSwatch();
     updateTimelineActiveLayerLabel();
+    if (m_minimalMode) {
+        QTimer::singleShot(0, this, &MCanvasOverlay::hideLegacyDesktopChrome);
+    }
 }
 
 void MCanvasOverlay::onActiveToolChanged()
@@ -3097,6 +3136,12 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
 {
     if (m_destroying || !m_minimalMode || !m_mainWindow) {
         return QObject::eventFilter(watched, event);
+    }
+
+    // Keep QMdiArea viewport 100% edge-to-edge (zero top tabBar reserve) and canvas scrollbars hidden on resize/layout
+    if ((event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest || event->type() == QEvent::Show) &&
+        (watched->property("mcanvasFiltered").toBool() || watched->property("mcanvasCanvasFiltered").toBool())) {
+        QTimer::singleShot(0, this, &MCanvasOverlay::hideLegacyDesktopChrome);
     }
 
 #ifdef Q_OS_ANDROID
