@@ -915,4 +915,517 @@ MCanvasSketchbookExport::WebExportOptions MCanvasSketchbookExportDialog::webOpti
     return o;
 }
 
+// ============================================================================
+// MCanvasDocumentPagePropertiesDialog (Sketchbook-like Page Properties for Normal Docs)
+// ============================================================================
+
+namespace {
+
+class LiveDocumentPagePreviewWidget : public QWidget
+{
+public:
+    explicit LiveDocumentPagePreviewWidget(const MCanvasDocumentPageProps *props,
+                                           QWidget *parent = nullptr)
+        : QWidget(parent)
+        , m_props(props)
+    {
+        setMinimumSize(180, 195);
+        setMaximumHeight(210);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.fillRect(rect(), QColor("#121218"));
+
+        if (!m_props) return;
+        const qreal aspect = qBound(0.45,
+                                    qreal(qMax(1, m_props->widthPx)) / qreal(qMax(1, m_props->heightPx)),
+                                    2.1);
+        const qreal availW = width() - 40.0;
+        const qreal availH = height() - 28.0;
+        qreal pw = availH * aspect;
+        qreal ph = availH;
+        if (pw > availW) {
+            pw = availW;
+            ph = pw / aspect;
+        }
+        const QRectF pageRect((width() - pw) * 0.5, (height() - ph) * 0.5, pw, ph);
+
+        // Soft drop shadow
+        p.fillRect(pageRect.translated(4.0, 5.0), QColor(0, 0, 0, 115));
+
+        if (!m_props->enablePaperLayer) {
+            // Transparency checkerboard preview
+            p.save();
+            p.setClipRect(pageRect);
+            const int cell = 10;
+            for (int y = int(pageRect.top()); y < int(pageRect.bottom()) + cell; y += cell) {
+                for (int x = int(pageRect.left()); x < int(pageRect.right()) + cell; x += cell) {
+                    const bool alt = (((x - int(pageRect.left())) / cell) + ((y - int(pageRect.top())) / cell)) % 2 == 0;
+                    p.fillRect(QRect(x, y, cell, cell), alt ? QColor("#3A3A44") : QColor("#26262E"));
+                }
+            }
+            p.restore();
+            p.setPen(QPen(QColor(255, 255, 255, 55), 1.0));
+            p.drawRect(pageRect);
+            return;
+        }
+
+        // Render authentic sketchbook paper stock + grain + template preview
+        MCanvasSketchbookDoc tmp;
+        tmp.pageWidthPx = qMax(100, m_props->widthPx);
+        tmp.pageHeightPx = qMax(100, m_props->heightPx);
+        tmp.paperColor = m_props->paperColor;
+        tmp.paperGrain = m_props->paperGrain;
+        tmp.roundedCorners = false;
+        MCanvasSketchbookPage pg;
+        pg.id = QStringLiteral("preview");
+        pg.useCustomBg = true;
+        pg.customBgColor = m_props->paperColor;
+        pg.showPaperGrain = m_props->paperGrain;
+        pg.paperTemplate = m_props->paperTemplate;
+        tmp.pages.append(pg);
+
+        const QSize renderSz(qBound(120, qRound(pw * 2.0), 720),
+                             qBound(120, qRound(ph * 2.0), 720));
+        const QImage previewImg = MCanvasSketchbookRender::renderPageBackgroundImage(tmp, 0, renderSz);
+        if (!previewImg.isNull()) {
+            p.drawImage(pageRect, previewImg);
+        } else {
+            p.fillRect(pageRect, m_props->paperColor);
+        }
+        p.setPen(QPen(QColor(255, 255, 255, 50), 1.0));
+        p.drawRect(pageRect);
+    }
+
+private:
+    const MCanvasDocumentPageProps *m_props {nullptr};
+};
+
+} // namespace
+
+MCanvasDocumentPagePropertiesDialog::MCanvasDocumentPagePropertiesDialog(
+    const MCanvasDocumentPageProps &initialProps,
+    QWidget *parent)
+    : QDialog(parent)
+    , m_props(initialProps)
+    , m_currentUnit(qBound(0, initialProps.unitIndex, 3))
+{
+    setWindowTitle(tr("Page Properties"));
+    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    setModal(true);
+    setProperty("mcanvasDecorated", true);
+    setProperty("mcanvasFrameless", true);
+    resize(590, 660);
+    setMinimumSize(440, 520);
+
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+
+    auto *frame = new QFrame(this);
+    frame->setObjectName(QStringLiteral("mcanvasDialogFrame"));
+    outer->addWidget(frame);
+
+    auto *root = new QVBoxLayout(frame);
+    root->setContentsMargins(20, 16, 20, 18);
+    root->setSpacing(12);
+
+    // ===== Draggable Header =====
+    m_dragHeader = new QWidget(frame);
+    m_dragHeader->setCursor(Qt::OpenHandCursor);
+    m_dragHeader->installEventFilter(this);
+    auto *topRow = new QHBoxLayout(m_dragHeader);
+    topRow->setContentsMargins(0, 0, 0, 0);
+    topRow->setSpacing(10);
+
+    auto *heading = new QLabel(tr("Page Properties"), m_dragHeader);
+    heading->setStyleSheet(QStringLiteral(
+        "color: #FFFFFF; font-size: 18px; font-weight: 700; background: transparent; border: none;"));
+    topRow->addWidget(heading);
+    topRow->addStretch(1);
+
+    const bool isLight = (MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight);
+    auto *closeBtn = new QToolButton(m_dragHeader);
+    closeBtn->setObjectName(QStringLiteral("mcanvasWinCloseBtn"));
+    closeBtn->setCursor(Qt::ArrowCursor);
+    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 16));
+    closeBtn->setIconSize(QSize(16, 16));
+    closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    connect(closeBtn, &QToolButton::clicked, this, &QDialog::reject);
+    topRow->addWidget(closeBtn);
+    root->addWidget(m_dragHeader);
+
+    // ===== Segmented Tabs: Paper & Guides | Page Size & DPI =====
+    auto *segFrame = new QFrame(frame);
+    segFrame->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: #0E0E13; border: 1px solid rgba(255,255,255,14); border-radius: 12px; }"));
+    auto *segLayout = new QHBoxLayout(segFrame);
+    segLayout->setContentsMargins(4, 4, 4, 4);
+    segLayout->setSpacing(4);
+
+    auto *tabGroup = new QButtonGroup(this);
+    tabGroup->setExclusive(true);
+    const QStringList tabTitles = {tr("Paper && Guides"), tr("Page Size && DPI")};
+    for (int i = 0; i < tabTitles.size(); ++i) {
+        auto *btn = new QPushButton(tabTitles[i], segFrame);
+        btn->setObjectName(QStringLiteral("mcanvasSegBtn"));
+        btn->setCheckable(true);
+        if (i == 0) btn->setChecked(true);
+        tabGroup->addButton(btn, i);
+        segLayout->addWidget(btn, 1);
+    }
+    root->addWidget(segFrame);
+
+    m_tabs = new QStackedWidget(frame);
+    connect(tabGroup, &QButtonGroup::idClicked, m_tabs, &QStackedWidget::setCurrentIndex);
+
+    // =========================================================================
+    // TAB 0: PAPER STOCK, GRAIN & TEMPLATES (with live preview)
+    // =========================================================================
+    auto *paperScroll = new QScrollArea(m_tabs);
+    paperScroll->setWidgetResizable(true);
+    paperScroll->setFrameShape(QFrame::NoFrame);
+    paperScroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+    auto *paperPage = new QWidget(paperScroll);
+    auto *paperLayout = new QVBoxLayout(paperPage);
+    paperLayout->setContentsMargins(2, 4, 6, 4);
+    paperLayout->setSpacing(10);
+
+    auto *previewCard = new QFrame(paperPage);
+    previewCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *prevLay = new QVBoxLayout(previewCard);
+    prevLay->setContentsMargins(8, 8, 8, 8);
+    m_pagePreviewWidget = new LiveDocumentPagePreviewWidget(&m_props, previewCard);
+    prevLay->addWidget(m_pagePreviewWidget);
+    paperLayout->addWidget(previewCard);
+
+    paperLayout->addWidget(makeSectionTitle(tr("Paper Stock & Color"), paperPage));
+    auto *stockCard = new QFrame(paperPage);
+    stockCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *stockV = new QVBoxLayout(stockCard);
+    stockV->setContentsMargins(14, 12, 14, 12);
+    stockV->setSpacing(10);
+
+    m_enablePaperCheck = new QCheckBox(tr("Use Sketchbook Paper Background Layer (locked bottom layer)"), stockCard);
+    m_enablePaperCheck->setChecked(m_props.enablePaperLayer);
+    connect(m_enablePaperCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_props.enablePaperLayer = on;
+        if (m_paperColorBtn) m_paperColorBtn->setEnabled(on);
+        if (m_paperGrainCheck) m_paperGrainCheck->setEnabled(on);
+        updateSummaryAndPreview();
+    });
+    stockV->addWidget(m_enablePaperCheck);
+
+    auto *swatchRow = new QHBoxLayout();
+    swatchRow->setSpacing(8);
+    const QList<QPair<QString, QColor>> paperSwatches = {
+        {tr("Pure White"),    QColor("#FFFFFF")},
+        {tr("Natural White"), QColor("#FAF9F6")},
+        {tr("Warm Cream"),    QColor("#F4EFE6")},
+        {tr("Aged Ivory"),    QColor("#EAE0CC")},
+        {tr("Kraft Tan"),     QColor("#D6BE99")},
+        {tr("Toned Gray"),    QColor("#CFCFD4")},
+        {tr("Charcoal"),      QColor("#1E1E26")},
+    };
+    for (const auto &sw : paperSwatches) {
+        auto *b = new QPushButton(stockCard);
+        b->setToolTip(sw.first);
+        b->setFixedSize(28, 28);
+        b->setStyleSheet(QStringLiteral(
+            "QPushButton { background:%1; border:2px solid rgba(255,255,255,60); border-radius:14px; }"
+            "QPushButton:hover { border-color:#FFFFFF; }").arg(sw.second.name()));
+        connect(b, &QPushButton::clicked, this, [this, col = sw.second]() {
+            m_props.enablePaperLayer = true;
+            if (m_enablePaperCheck) m_enablePaperCheck->setChecked(true);
+            m_props.paperColor = col;
+            styleColorButton(m_paperColorBtn, col);
+            updateSummaryAndPreview();
+        });
+        swatchRow->addWidget(b);
+    }
+    m_paperColorBtn = new QPushButton(tr("Custom…"), stockCard);
+    styleColorButton(m_paperColorBtn, m_props.paperColor);
+    m_paperColorBtn->setEnabled(m_props.enablePaperLayer);
+    connect(m_paperColorBtn, &QPushButton::clicked, this, [this]() {
+        const QColor c = QColorDialog::getColor(m_props.paperColor, this, tr("Paper Color"));
+        if (c.isValid()) {
+            m_props.paperColor = c;
+            styleColorButton(m_paperColorBtn, c);
+            updateSummaryAndPreview();
+        }
+    });
+    swatchRow->addWidget(m_paperColorBtn);
+    swatchRow->addStretch(1);
+    stockV->addLayout(swatchRow);
+
+    m_paperGrainCheck = new QCheckBox(tr("Subtle paper grain / tooth texture"), stockCard);
+    m_paperGrainCheck->setChecked(m_props.paperGrain);
+    m_paperGrainCheck->setEnabled(m_props.enablePaperLayer);
+    connect(m_paperGrainCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_props.paperGrain = on;
+        updateSummaryAndPreview();
+    });
+    stockV->addWidget(m_paperGrainCheck);
+    paperLayout->addWidget(stockCard);
+
+    paperLayout->addWidget(makeSectionTitle(tr("Paper Template & Guides"), paperPage));
+    auto *tplCard = new QFrame(paperPage);
+    tplCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *tplGrid = new QGridLayout(tplCard);
+    tplGrid->setContentsMargins(12, 12, 12, 12);
+    tplGrid->setSpacing(6);
+
+    m_templateGroup = new QButtonGroup(this);
+    m_templateGroup->setExclusive(true);
+    const QList<QPair<MCanvasPaperTemplate, QString>> templates = {
+        {MCanvasPaperTemplate::Blank,         tr("Blank Paper")},
+        {MCanvasPaperTemplate::DotGrid,       tr("Dot Grid")},
+        {MCanvasPaperTemplate::SquareGrid,    tr("Graph Grid")},
+        {MCanvasPaperTemplate::Lined,         tr("Ruled Lined")},
+        {MCanvasPaperTemplate::Isometric,     tr("Isometric Grid")},
+        {MCanvasPaperTemplate::Storyboard2x2, tr("Storyboard 2×2")},
+        {MCanvasPaperTemplate::Comic3Panel,   tr("Comic 3-Panel")},
+    };
+    for (int i = 0; i < templates.size(); ++i) {
+        auto *btn = new QPushButton(templates[i].second, tplCard);
+        btn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+        btn->setCheckable(true);
+        btn->setChecked(m_props.paperTemplate == templates[i].first);
+        m_templateGroup->addButton(btn, int(templates[i].first));
+        tplGrid->addWidget(btn, i / 3, i % 3);
+    }
+    connect(m_templateGroup, &QButtonGroup::idClicked, this, [this](int id) {
+        m_props.enablePaperLayer = true;
+        if (m_enablePaperCheck) m_enablePaperCheck->setChecked(true);
+        m_props.paperTemplate = static_cast<MCanvasPaperTemplate>(qBound(0, id, 6));
+        updateSummaryAndPreview();
+    });
+    paperLayout->addWidget(tplCard);
+
+    paperLayout->addStretch(1);
+    paperScroll->setWidget(paperPage);
+    m_tabs->addWidget(paperScroll);
+
+    // =========================================================================
+    // TAB 1: PAGE SIZE, UNITS, DPI & RESIZE MODE
+    // =========================================================================
+    auto *sizeScroll = new QScrollArea(m_tabs);
+    sizeScroll->setWidgetResizable(true);
+    sizeScroll->setFrameShape(QFrame::NoFrame);
+    sizeScroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+    auto *sizePage = new QWidget(sizeScroll);
+    auto *sizeLayout = new QVBoxLayout(sizePage);
+    sizeLayout->setContentsMargins(2, 4, 6, 4);
+    sizeLayout->setSpacing(10);
+
+    sizeLayout->addWidget(makeSectionTitle(tr("Page Size Presets"), sizePage));
+    auto *presetGrid = new QGridLayout();
+    presetGrid->setSpacing(6);
+
+    const QSize screenSz = screen() ? screen()->geometry().size() : QSize(1920, 1080);
+    struct PresetDef { QString label; int w; int h; double dpi; };
+    const QList<PresetDef> presets = {
+        {tr("Moleskine Portrait"),  1600, 2200, 300.0},
+        {tr("Moleskine Landscape"), 2200, 1600, 300.0},
+        {tr("Square 2K"),           2048, 2048, 300.0},
+        {tr("Portrait 4:5"),        1600, 2000, 300.0},
+        {tr("A5 300 DPI"),          1748, 2480, 300.0},
+        {tr("A4 300 DPI"),          2480, 3508, 300.0},
+        {tr("A3 300 DPI"),          3508, 4961, 300.0},
+        {tr("Comic US"),            2063, 3075, 300.0},
+        {tr("Manga B5"),            2150, 3035, 300.0},
+        {tr("HD 1080p"),            1920, 1080, 150.0},
+        {tr("4K UHD"),              3840, 2160, 150.0},
+        {tr("Screen"), screenSz.width(), screenSz.height(), 150.0},
+    };
+    for (int i = 0; i < presets.size(); ++i) {
+        const auto &pr = presets[i];
+        auto *chip = new QPushButton(pr.label, sizePage);
+        chip->setObjectName(QStringLiteral("mcanvasChipBtn"));
+        connect(chip, &QPushButton::clicked, this, [this, pr]() {
+            applySizePreset(pr.w, pr.h, pr.dpi);
+        });
+        presetGrid->addWidget(chip, i / 3, i % 3);
+    }
+    sizeLayout->addLayout(presetGrid);
+
+    sizeLayout->addWidget(makeSectionTitle(tr("Custom Page Dimensions"), sizePage));
+    auto *dimCard = new QFrame(sizePage);
+    dimCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *dimGrid = new QGridLayout(dimCard);
+    dimGrid->setContentsMargins(14, 14, 14, 14);
+    dimGrid->setSpacing(10);
+
+    m_widthSpin = new QDoubleSpinBox(dimCard);
+    m_widthSpin->setRange(1.0, 20000.0);
+    m_widthSpin->setDecimals(m_currentUnit == 0 ? 0 : 2);
+    m_widthSpin->setValue(pixelsToUnit(m_props.widthPx, m_currentUnit, m_props.dpi));
+
+    m_heightSpin = new QDoubleSpinBox(dimCard);
+    m_heightSpin->setRange(1.0, 20000.0);
+    m_heightSpin->setDecimals(m_currentUnit == 0 ? 0 : 2);
+    m_heightSpin->setValue(pixelsToUnit(m_props.heightPx, m_currentUnit, m_props.dpi));
+
+    auto *swapBtn = new QPushButton(QStringLiteral("⇄"), dimCard);
+    swapBtn->setFixedSize(40, 34);
+    swapBtn->setToolTip(tr("Swap Width and Height"));
+    connect(swapBtn, &QPushButton::clicked, this, &MCanvasDocumentPagePropertiesDialog::onSwapDimensions);
+
+    m_unitCombo = new QComboBox(dimCard);
+    m_unitCombo->addItems({tr("Pixels (px)"), tr("Inches (in)"), tr("Centimeters (cm)"), tr("Millimeters (mm)")});
+    m_unitCombo->setCurrentIndex(m_currentUnit);
+    connect(m_unitCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MCanvasDocumentPagePropertiesDialog::onUnitChanged);
+
+    m_dpiSpin = new QDoubleSpinBox(dimCard);
+    m_dpiSpin->setRange(36.0, 2400.0);
+    m_dpiSpin->setDecimals(1);
+    m_dpiSpin->setValue(m_props.dpi);
+    m_dpiSpin->setSuffix(QStringLiteral(" ppi"));
+
+    m_resizeModeCombo = new QComboBox(dimCard);
+    m_resizeModeCombo->addItem(tr("Crop / Expand Canvas (Center)"), 0);
+    m_resizeModeCombo->addItem(tr("Scale Artwork to New Size"), 1);
+    m_resizeModeCombo->setCurrentIndex(qBound(0, m_props.resizeMode, 1));
+    connect(m_resizeModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        m_props.resizeMode = qBound(0, idx, 1);
+    });
+
+    dimGrid->addWidget(new QLabel(tr("Width"), dimCard), 0, 0);
+    dimGrid->addWidget(new QLabel(tr("Height"), dimCard), 0, 2);
+    dimGrid->addWidget(m_widthSpin, 1, 0);
+    dimGrid->addWidget(swapBtn, 1, 1);
+    dimGrid->addWidget(m_heightSpin, 1, 2);
+    dimGrid->addWidget(new QLabel(tr("Units"), dimCard), 2, 0);
+    dimGrid->addWidget(new QLabel(tr("Resolution"), dimCard), 2, 2);
+    dimGrid->addWidget(m_unitCombo, 3, 0);
+    dimGrid->addWidget(m_dpiSpin, 3, 2);
+    dimGrid->addWidget(new QLabel(tr("When Size Changes"), dimCard), 4, 0, 1, 3);
+    dimGrid->addWidget(m_resizeModeCombo, 5, 0, 1, 3);
+    dimGrid->setColumnStretch(0, 1);
+    dimGrid->setColumnStretch(2, 1);
+    sizeLayout->addWidget(dimCard);
+
+    connect(m_widthSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MCanvasDocumentPagePropertiesDialog::updateSummaryAndPreview);
+    connect(m_heightSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MCanvasDocumentPagePropertiesDialog::updateSummaryAndPreview);
+    connect(m_dpiSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MCanvasDocumentPagePropertiesDialog::updateSummaryAndPreview);
+
+    sizeLayout->addStretch(1);
+    sizeScroll->setWidget(sizePage);
+    m_tabs->addWidget(sizeScroll);
+
+    root->addWidget(m_tabs, 1);
+
+    // ===== Summary + Footer =====
+    m_summaryLabel = new QLabel(frame);
+    m_summaryLabel->setStyleSheet(QStringLiteral(
+        "color: #8E8E93; font-size: 12px; padding: 2px 4px; background: transparent; border: none;"));
+    root->addWidget(m_summaryLabel);
+
+    auto *footer = new QHBoxLayout();
+    footer->setSpacing(10);
+    auto *cancelBtn = new QPushButton(tr("Cancel"), frame);
+    cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+
+    auto *applyBtn = new QPushButton(tr("Apply Page Properties"), frame);
+    applyBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    applyBtn->setDefault(true);
+    connect(applyBtn, &QPushButton::clicked, this, &QDialog::accept);
+
+    footer->addWidget(cancelBtn);
+    footer->addStretch(1);
+    footer->addWidget(applyBtn);
+    root->addLayout(footer);
+
+    updateSummaryAndPreview();
+}
+
+void MCanvasDocumentPagePropertiesDialog::applySizePreset(int wPx, int hPx, double dpi)
+{
+    m_updatingSpins = true;
+    m_props.widthPx = qBound(64, wPx, 20000);
+    m_props.heightPx = qBound(64, hPx, 20000);
+    m_props.dpi = qBound(36.0, dpi, 2400.0);
+    m_dpiSpin->setValue(m_props.dpi);
+    m_widthSpin->setValue(pixelsToUnit(m_props.widthPx, m_currentUnit, m_props.dpi));
+    m_heightSpin->setValue(pixelsToUnit(m_props.heightPx, m_currentUnit, m_props.dpi));
+    m_updatingSpins = false;
+    updateSummaryAndPreview();
+}
+
+void MCanvasDocumentPagePropertiesDialog::onUnitChanged(int newUnit)
+{
+    const qreal dpi = m_dpiSpin->value();
+    const qreal wPx = unitToPixels(m_widthSpin->value(), m_currentUnit, dpi);
+    const qreal hPx = unitToPixels(m_heightSpin->value(), m_currentUnit, dpi);
+    m_currentUnit = qBound(0, newUnit, 3);
+    m_props.unitIndex = m_currentUnit;
+
+    m_updatingSpins = true;
+    const int dec = (m_currentUnit == 0) ? 0 : 2;
+    m_widthSpin->setDecimals(dec);
+    m_heightSpin->setDecimals(dec);
+    m_widthSpin->setValue(pixelsToUnit(wPx, m_currentUnit, dpi));
+    m_heightSpin->setValue(pixelsToUnit(hPx, m_currentUnit, dpi));
+    m_updatingSpins = false;
+    updateSummaryAndPreview();
+}
+
+void MCanvasDocumentPagePropertiesDialog::onSwapDimensions()
+{
+    m_updatingSpins = true;
+    const double w = m_widthSpin->value();
+    m_widthSpin->setValue(m_heightSpin->value());
+    m_heightSpin->setValue(w);
+    m_updatingSpins = false;
+    updateSummaryAndPreview();
+}
+
+void MCanvasDocumentPagePropertiesDialog::updateSummaryAndPreview()
+{
+    if (m_updatingSpins) return;
+    if (m_dpiSpin && m_widthSpin && m_heightSpin) {
+        m_props.dpi = qBound(36.0, m_dpiSpin->value(), 2400.0);
+        m_props.widthPx = qBound(64, qRound(unitToPixels(m_widthSpin->value(), m_currentUnit, m_props.dpi)), 20000);
+        m_props.heightPx = qBound(64, qRound(unitToPixels(m_heightSpin->value(), m_currentUnit, m_props.dpi)), 20000);
+    }
+    if (m_summaryLabel) {
+        const QString paperDesc = m_props.enablePaperLayer
+            ? QStringLiteral("%1%2").arg(
+                  MCanvasSketchbookStore::paperTemplateLabel(m_props.paperTemplate),
+                  m_props.paperGrain ? tr(" · Grain") : QString())
+            : tr("Transparent Canvas");
+        m_summaryLabel->setText(tr("%1 × %2 px  •  %3 ppi  •  %4")
+                                    .arg(m_props.widthPx)
+                                    .arg(m_props.heightPx)
+                                    .arg(qRound(m_props.dpi))
+                                    .arg(paperDesc));
+    }
+    if (m_pagePreviewWidget) {
+        m_pagePreviewWidget->update();
+    }
+}
+
+bool MCanvasDocumentPagePropertiesDialog::eventFilter(QObject *watched, QEvent *event)
+{
+#ifndef Q_OS_ANDROID
+    if (watched == m_dragHeader && event->type() == QEvent::MouseButtonPress) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton && windowHandle()) {
+            windowHandle()->startSystemMove();
+            return true;
+        }
+    }
+#endif
+    return QDialog::eventFilter(watched, event);
+}
+
 #include "moc_MCanvasSketchbookDialogs.cpp"

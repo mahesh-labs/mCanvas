@@ -287,6 +287,12 @@ QWidget *MCanvasActionsSheet::buildCanvasTab()
     layout->addWidget(createActionRow(tr("Clear Layer / Selection"), QStringLiteral("clear")));
 
     layout->addWidget(makeSectionLabel(tr("Canvas & Image"), container));
+    layout->addWidget(createCustomRow(
+        tr("Page Properties (Paper, Guides & Size)…"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestOpenPageProperties();
+        }));
     layout->addWidget(createActionRow(tr("Resize Image…"), QStringLiteral("imagesize")));
     layout->addWidget(createActionRow(tr("Resize Canvas…"), QStringLiteral("canvassize")));
     layout->addWidget(createActionRow(tr("Trim to Image Size"), QStringLiteral("trim_to_image")));

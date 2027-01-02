@@ -12,6 +12,7 @@
 #include "MCanvasRadialMenu.h"
 #include "MCanvasReferenceWidget.h"
 #include "MCanvasSheets.h"
+#include "MCanvasSketchbookDialogs.h"
 #include "MCanvasSketchbookExport.h"
 #include "MCanvasSketchbookModel.h"
 #include "MCanvasSketchbookWidget.h"
@@ -35,10 +36,12 @@
 #include "filter/kis_filter_registry.h"
 #include "kactioncollection.h"
 #include "kis_adjustment_layer.h"
+#include "kis_annotation.h"
 #include "kis_canvas_resource_provider.h"
 #include "kis_command_utils.h"
 #include "kis_config.h"
 #include "kis_fill_painter.h"
+#include "kis_filter_strategy.h"
 #include "kis_icon_utils.h"
 #include "kis_image.h"
 #include "kis_image_config.h"
@@ -79,6 +82,8 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QGraphicsDropShadowEffect>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLineEdit>
 #include <QMdiArea>
 #include <QMdiSubWindow>
@@ -590,6 +595,7 @@ void MCanvasOverlay::buildTopPills()
         connect(sheet, &MCanvasActionsSheet::requestToggleGrayscaleCheck, this, &MCanvasOverlay::toggleGrayscaleValueCheck);
         connect(sheet, &MCanvasActionsSheet::requestOpenRadialMenu, this, &MCanvasOverlay::openRadialMenuAtCursor);
         connect(sheet, &MCanvasActionsSheet::requestApplyWorkspacePreset, this, &MCanvasOverlay::applyWorkspacePreset);
+        connect(sheet, &MCanvasActionsSheet::requestOpenPageProperties, this, &MCanvasOverlay::openDocumentPageProperties);
         m_popover->hostCustomWidget(sheet, tr("Studio Menu"), QStringLiteral("sheet:actions"));
         m_popover->showAnchored(m_leftPill->geometry(), QSize(360, 560), popoverAlignForBox(HudBoxId::MenuBox));
         syncBrushAndUndoState();
@@ -679,6 +685,9 @@ void MCanvasOverlay::buildTopPills()
         if (QAction *exportAct = findAction(QStringLiteral("file_export_file"))) {
             menu.addAction(exportAct);
         }
+        menu.addSeparator();
+        QAction *pagePropsAct = menu.addAction(tr("Page Properties (Paper, Guides & Size)…"));
+        connect(pagePropsAct, &QAction::triggered, this, &MCanvasOverlay::openDocumentPageProperties);
         menu.addSeparator();
         const QList<QPointer<KisView>> views = KisPart::instance()->views();
         for (const QPointer<KisView> &v : views) {
@@ -3139,6 +3148,183 @@ void MCanvasOverlay::exportSocialTimelapse()
         QStringLiteral("-movflags"), QStringLiteral("+faststart"),
         outFile
     });
+}
+
+void MCanvasOverlay::openDocumentPageProperties()
+{
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) {
+        return;
+    }
+    KisDocument *doc = m_mainWindow->activeView()->document();
+    KisImageSP img = doc->image();
+    if (!img || !img->root()) {
+        return;
+    }
+
+    // Read existing page properties from saved image annotation (if any) + live image dimensions
+    MCanvasDocumentPageProps props;
+    props.widthPx = qMax(64, img->width());
+    props.heightPx = qMax(64, img->height());
+    props.dpi = qBound(36.0, img->xRes() * 72.0, 2400.0);
+    props.unitIndex = 0;
+    props.resizeMode = 0;
+    props.enablePaperLayer = true;
+    props.paperColor = QColor(QStringLiteral("#FAF9F6"));
+    props.paperGrain = false;
+    props.paperTemplate = MCanvasPaperTemplate::Blank;
+
+    // Detect if there is already a Paper Background layer
+    KisNodeSP existingPaperNode;
+    KisNodeSP defaultBgNode;
+    for (KisNodeSP ch = img->root()->firstChild(); ch; ch = ch->nextSibling()) {
+        if (ch->name() == QStringLiteral("Paper Background")) {
+            existingPaperNode = ch;
+        } else if (ch->name() == QStringLiteral("Background") || ch->name() == i18n("Background")) {
+            defaultBgNode = ch;
+        }
+    }
+
+    if (KisAnnotationSP ann = img->annotation(QStringLiteral("mcanvas-page-props"))) {
+        const QJsonDocument jdoc = QJsonDocument::fromJson(ann->annotation());
+        if (jdoc.isObject()) {
+            const QJsonObject obj = jdoc.object();
+            if (obj.contains(QStringLiteral("enablePaperLayer"))) {
+                props.enablePaperLayer = obj.value(QStringLiteral("enablePaperLayer")).toBool(true);
+            }
+            const QColor col(obj.value(QStringLiteral("paperColor")).toString());
+            if (col.isValid()) {
+                props.paperColor = col;
+            }
+            props.paperGrain = obj.value(QStringLiteral("paperGrain")).toBool(false);
+            props.paperTemplate = static_cast<MCanvasPaperTemplate>(
+                qBound(0, obj.value(QStringLiteral("paperTemplate")).toInt(0), 6));
+            props.unitIndex = qBound(0, obj.value(QStringLiteral("unitIndex")).toInt(0), 3);
+        }
+    } else {
+        // Default to current image background color if available
+        const QColor projBg = img->defaultProjectionColor().toQColor();
+        if (projBg.isValid() && projBg.alpha() > 0) {
+            props.paperColor = projBg;
+        }
+    }
+
+    MCanvasDocumentPagePropertiesDialog dlg(props, m_mainWindow);
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const MCanvasDocumentPageProps res = dlg.resultProps();
+    const int newW = qBound(64, res.widthPx, 20000);
+    const int newH = qBound(64, res.heightPx, 20000);
+    const double newRes = qBound(36.0, res.dpi, 2400.0) / 72.0;
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+
+    // 1. Persist page properties right inside the .kra image annotations
+    QJsonObject meta;
+    meta.insert(QStringLiteral("enablePaperLayer"), res.enablePaperLayer);
+    meta.insert(QStringLiteral("paperColor"), res.paperColor.name());
+    meta.insert(QStringLiteral("paperGrain"), res.paperGrain);
+    meta.insert(QStringLiteral("paperTemplate"), int(res.paperTemplate));
+    meta.insert(QStringLiteral("unitIndex"), res.unitIndex);
+    const QByteArray payload = QJsonDocument(meta).toJson(QJsonDocument::Compact);
+    img->addAnnotation(new KisAnnotation(QStringLiteral("mcanvas-page-props"),
+                                         QStringLiteral("mCanvas Page Properties"),
+                                         payload));
+
+    // 2. Apply page size / DPI change first so paper texture & templates render razor-sharp
+    const bool sizeChanged = (newW != img->width() || newH != img->height());
+    const bool dpiChanged = (qAbs(newRes - img->xRes()) > 0.001);
+    if (sizeChanged) {
+        if (res.resizeMode == 1) {
+            KisFilterStrategy *strat = KisFilterStrategyRegistry::instance()->value(QStringLiteral("Bicubic"));
+            img->scaleImage(QSize(newW, newH), newRes, newRes, strat);
+        } else {
+            if (dpiChanged) {
+                img->setResolution(newRes, newRes);
+            }
+            const int dx = (img->width() - newW) / 2;
+            const int dy = (img->height() - newH) / 2;
+            img->resizeImage(QRect(dx, dy, newW, newH));
+        }
+        img->waitForDone();
+    } else if (dpiChanged) {
+        img->setResolution(newRes, newRes);
+    }
+
+    // Re-locate paper layer after any resize
+    existingPaperNode.clear();
+    defaultBgNode.clear();
+    for (KisNodeSP ch = img->root()->firstChild(); ch; ch = ch->nextSibling()) {
+        if (ch->name() == QStringLiteral("Paper Background")) {
+            existingPaperNode = ch;
+        } else if (ch->name() == QStringLiteral("Background") || ch->name() == i18n("Background")) {
+            defaultBgNode = ch;
+        }
+    }
+
+    // 3. Create, update, or remove the locked bottom "Paper Background" layer
+    if (!res.enablePaperLayer) {
+        if (existingPaperNode) {
+            existingPaperNode->setUserLocked(false);
+            img->removeNode(existingPaperNode);
+        }
+        if (defaultBgNode && !defaultBgNode->visible()) {
+            defaultBgNode->setVisible(false);
+        }
+    } else {
+        MCanvasSketchbookDoc tmpBook;
+        tmpBook.pageWidthPx = img->width();
+        tmpBook.pageHeightPx = img->height();
+        tmpBook.paperColor = res.paperColor;
+        tmpBook.paperGrain = res.paperGrain;
+        tmpBook.roundedCorners = false;
+        MCanvasSketchbookPage tmpPg;
+        tmpPg.id = QStringLiteral("doc_page");
+        tmpPg.useCustomBg = true;
+        tmpPg.customBgColor = res.paperColor;
+        tmpPg.showPaperGrain = res.paperGrain;
+        tmpPg.paperTemplate = res.paperTemplate;
+        tmpBook.pages.append(tmpPg);
+
+        const QImage bgImg = MCanvasSketchbookRender::renderPageBackgroundImage(
+            tmpBook, 0, QSize(img->width(), img->height()));
+
+        if (existingPaperNode && existingPaperNode->paintDevice()) {
+            existingPaperNode->setUserLocked(false);
+            existingPaperNode->paintDevice()->clear();
+            existingPaperNode->paintDevice()->convertFromQImage(bgImg, nullptr);
+            existingPaperNode->setVisible(true);
+            existingPaperNode->setUserLocked(true);
+            if (img->root()->firstChild() != existingPaperNode) {
+                img->moveNode(existingPaperNode, img->root(), KisNodeSP());
+            }
+        } else {
+            KisPaintLayerSP paperLayer = new KisPaintLayer(img, QStringLiteral("Paper Background"), OPACITY_OPAQUE_U8);
+            paperLayer->paintDevice()->convertFromQImage(bgImg, nullptr);
+            paperLayer->setUserLocked(true);
+            img->addNode(paperLayer, img->root(), KisNodeSP());
+        }
+
+        // If Krita's default opaque solid "Background" layer sits above Paper Background, hide it non-destructively
+        // so the newly chosen paper color, grain, and guides show through immediately.
+        if (defaultBgNode && defaultBgNode->visible()) {
+            defaultBgNode->setVisible(false);
+        }
+    }
+
+    img->refreshGraphAsync();
+    doc->setModified(true);
+    QApplication::restoreOverrideCursor();
+
+    updateDocumentPill();
+    MCanvasNotificationManager::instance()->notify(
+        tr("Page Properties Applied"),
+        res.enablePaperLayer
+            ? tr("%1 × %2 px · %3").arg(img->width()).arg(img->height())
+                  .arg(MCanvasSketchbookStore::paperTemplateLabel(res.paperTemplate))
+            : tr("%1 × %2 px · Transparent Canvas").arg(img->width()).arg(img->height()),
+        MCanvasNoticeKind::Success);
 }
 
 void MCanvasOverlay::openSketchbookPageInStudio(const MCanvasSketchbookDoc &bookDoc,

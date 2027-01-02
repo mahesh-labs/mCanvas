@@ -10,6 +10,7 @@
 #include <QList>
 
 class QButtonGroup;
+class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QGridLayout;
@@ -99,6 +100,8 @@ private:
     QPushButton *m_bgColorBtn {nullptr};
     QSlider *m_bgOpacitySlider {nullptr};
     QLabel *m_bgOpacityLabel {nullptr};
+    QCheckBox *m_paperGrainCheck {nullptr};
+    QComboBox *m_paperTemplateCombo {nullptr};
     QLineEdit *m_descEdit {nullptr};
 
     // Custom saved templates UI

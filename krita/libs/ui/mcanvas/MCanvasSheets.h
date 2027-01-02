@@ -45,6 +45,7 @@ Q_SIGNALS:
     void requestToggleGrayscaleCheck();
     void requestOpenRadialMenu();
     void requestExportSocialTimelapse();
+    void requestOpenPageProperties();
 
 private:
     QAction *findAction(const QString &name) const;

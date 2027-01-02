@@ -112,6 +112,7 @@ private Q_SLOTS:
     void applyWorkspacePreset(const QString &presetId);
     void exportSocialTimelapse();
     void openOnionSkinMenu();
+    void openDocumentPageProperties();
     void openSketchbookPageInStudio(const MCanvasSketchbookDoc &bookDoc,
                                     int pageIndex);
     void returnToSketchbookFromStudio();

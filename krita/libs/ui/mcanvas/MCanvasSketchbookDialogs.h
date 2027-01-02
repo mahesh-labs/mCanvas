@@ -11,6 +11,7 @@
 #include <QDialog>
 #include <QImage>
 
+class QButtonGroup;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
@@ -121,6 +122,70 @@ private:
     QCheckBox *m_pageNumCheck {nullptr};
     QComboBox *m_dpiCombo {nullptr};
     QComboBox *m_webFormatCombo {nullptr};
+};
+
+/**
+ * Sketchbook-like page properties (size, DPI, paper color, grain texture, and
+ * paper templates/guides) for normal mCanvas documents.
+ */
+struct MCanvasDocumentPageProps {
+    int widthPx {2048};
+    int heightPx {2048};
+    double dpi {300.0};
+    int unitIndex {0}; // 0=px, 1=in, 2=cm, 3=mm
+    int resizeMode {0}; // 0=Crop/Expand Canvas (Center), 1=Scale Artwork
+
+    bool enablePaperLayer {true};
+    QColor paperColor {QColor(QStringLiteral("#FAF9F6"))};
+    bool paperGrain {false};
+    MCanvasPaperTemplate paperTemplate {MCanvasPaperTemplate::Blank};
+};
+
+/**
+ * Frameless, touch-friendly Page Properties dialog for normal documents:
+ *  - Tab 0: Paper Stock, Grain Texture, and 7 Paper Templates with Live Preview
+ *  - Tab 1: Page Size Presets, Custom Dimensions (px/in/cm/mm), Swap, DPI & Resize Mode
+ */
+class MCanvasDocumentPagePropertiesDialog : public QDialog
+{
+    Q_OBJECT
+
+public:
+    explicit MCanvasDocumentPagePropertiesDialog(const MCanvasDocumentPageProps &initialProps,
+                                                 QWidget *parent = nullptr);
+
+    MCanvasDocumentPageProps resultProps() const { return m_props; }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
+    void applySizePreset(int wPx, int hPx, double dpi);
+    void onUnitChanged(int newUnit);
+    void onSwapDimensions();
+    void updateSummaryAndPreview();
+
+    MCanvasDocumentPageProps m_props;
+    int m_currentUnit {0};
+    bool m_updatingSpins {false};
+
+    QWidget *m_dragHeader {nullptr};
+    QStackedWidget *m_tabs {nullptr};
+    QWidget *m_pagePreviewWidget {nullptr};
+    QLabel *m_summaryLabel {nullptr};
+
+    // Tab 0: Paper Stock & Templates
+    QCheckBox *m_enablePaperCheck {nullptr};
+    QPushButton *m_paperColorBtn {nullptr};
+    QCheckBox *m_paperGrainCheck {nullptr};
+    QButtonGroup *m_templateGroup {nullptr};
+
+    // Tab 1: Page Size & Resolution
+    QDoubleSpinBox *m_widthSpin {nullptr};
+    QDoubleSpinBox *m_heightSpin {nullptr};
+    QComboBox *m_unitCombo {nullptr};
+    QDoubleSpinBox *m_dpiSpin {nullptr};
+    QComboBox *m_resizeModeCombo {nullptr};
 };
 
 #endif // MCANVAS_SKETCHBOOK_DIALOGS_H

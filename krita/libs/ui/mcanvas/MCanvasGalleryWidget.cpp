@@ -25,10 +25,12 @@
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QListView>
 #include <QMenu>
@@ -45,6 +47,7 @@
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStyledItemDelegate>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -65,11 +68,24 @@ class GalleryCardDelegate : public QStyledItemDelegate
 public:
     GalleryCardDelegate(const QList<MCanvasSketchbookSummary> *books,
                         const QHash<QString, QImage> *coverCache,
+                        const QPersistentModelIndex *hoveredMenuIndex,
                         QObject *parent = nullptr)
         : QStyledItemDelegate(parent)
         , m_books(books)
         , m_coverCache(coverCache)
+        , m_hoveredMenuIndex(hoveredMenuIndex)
     {
+    }
+
+    static QRect menuButtonRect(const QRect &itemRect)
+    {
+        const QRect card = itemRect.adjusted(8, 8, -8, -8);
+        return QRect(card.right() - 36, card.bottom() - 38, 28, 28);
+    }
+
+    static QRect menuButtonHitRect(const QRect &itemRect)
+    {
+        return menuButtonRect(itemRect).adjusted(-6, -6, 6, 6);
     }
 
     QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override
@@ -134,7 +150,7 @@ public:
             }
         }
 
-        // Title
+        // Title (leave room on right for touch-friendly "..." menu button)
         const QString title = index.data(Qt::DisplayRole).toString();
         const QString fullPath = index.data(RoleFilePath).toString();
         const QString displayTitle = title.isEmpty() ? QFileInfo(fullPath).fileName() : title;
@@ -146,7 +162,7 @@ public:
         painter->setPen(QColor("#F2F2F7"));
 
         const QRectF textRect(cardRect.left() + 12, thumbRect.bottom() + 8,
-                              cardRect.width() - 24, 20);
+                              cardRect.width() - 54, 20);
         const QString elided = painter->fontMetrics().elidedText(
             displayTitle, Qt::ElideRight, int(textRect.width()));
         painter->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, elided);
@@ -171,10 +187,30 @@ public:
             painter->setFont(subFont);
             painter->setPen(isBook ? accent.lighter(135) : QColor("#8E8E93"));
             const QRectF subRect(cardRect.left() + 12, textRect.bottom(),
-                                 cardRect.width() - 24, 16);
+                                 cardRect.width() - 54, 16);
             painter->drawText(subRect, Qt::AlignLeft | Qt::AlignVCenter,
                               painter->fontMetrics().elidedText(subText, Qt::ElideRight, int(subRect.width())));
         }
+
+        // Touch-friendly "..." menu button in bottom-right corner of every card
+        const QRectF btnRect = menuButtonRect(option.rect);
+        const bool menuHovered = m_hoveredMenuIndex && m_hoveredMenuIndex->isValid() && (*m_hoveredMenuIndex == index);
+        QPainterPath btnPath;
+        btnPath.addRoundedRect(btnRect, 8.0, 8.0);
+        painter->fillPath(btnPath, menuHovered ? QColor(255, 255, 255, 36)
+                                               : (hovered ? QColor(255, 255, 255, 18) : QColor(255, 255, 255, 10)));
+        painter->setPen(QPen(menuHovered ? QColor(255, 255, 255, 85) : QColor(255, 255, 255, 26), 1.0));
+        painter->drawPath(btnPath);
+
+        // Crisp 3 horizontal dots (works identically across all OS fonts & Android)
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(menuHovered ? QColor("#FFFFFF") : QColor("#D1D1D6"));
+        const qreal cy = btnRect.center().y();
+        const qreal cx = btnRect.center().x();
+        const qreal dotR = 1.65;
+        painter->drawEllipse(QPointF(cx - 5.5, cy), dotR, dotR);
+        painter->drawEllipse(QPointF(cx,       cy), dotR, dotR);
+        painter->drawEllipse(QPointF(cx + 5.5, cy), dotR, dotR);
 
         painter->restore();
     }
@@ -182,6 +218,7 @@ public:
 private:
     const QList<MCanvasSketchbookSummary> *m_books {nullptr};
     const QHash<QString, QImage> *m_coverCache {nullptr};
+    const QPersistentModelIndex *m_hoveredMenuIndex {nullptr};
 };
 
 } // namespace
@@ -400,8 +437,21 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     m_gridView->setMouseTracking(true);
     m_gridView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_gridView->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_gridView->setItemDelegate(new GalleryCardDelegate(&m_sketchbooks, &m_coverImageCache, m_gridView));
+    m_gridView->setItemDelegate(new GalleryCardDelegate(&m_sketchbooks, &m_coverImageCache, &m_hoveredMenuIndex, m_gridView));
     m_gridView->setModel(m_unifiedModel);
+    m_gridView->viewport()->setMouseTracking(true);
+    m_gridView->viewport()->installEventFilter(this);
+
+    m_longPressTimer = new QTimer(this);
+    m_longPressTimer->setSingleShot(true);
+    m_longPressTimer->setInterval(480);
+    connect(m_longPressTimer, &QTimer::timeout, this, [this]() {
+        if (m_pressIndex.isValid() && m_gridView && m_gridView->viewport()) {
+            m_longPressTriggered = true;
+            m_suppressNextClick = true;
+            showItemMenu(m_pressIndex, m_gridView->viewport()->mapToGlobal(m_pressPos));
+        }
+    });
 
     connect(m_gridView, &QListView::clicked, this, &MCanvasGalleryWidget::onItemClicked);
     connect(m_gridView, &QListView::customContextMenuRequested, this, &MCanvasGalleryWidget::onItemContextMenu);
@@ -672,6 +722,10 @@ void MCanvasGalleryWidget::createPresetCanvas(const QString &title, int width, i
 
 void MCanvasGalleryWidget::onItemClicked(const QModelIndex &index)
 {
+    if (m_suppressNextClick) {
+        m_suppressNextClick = false;
+        return;
+    }
     if (!index.isValid() || !m_mainWindow) return;
     const bool isBook = index.data(RoleIsSketchbook).toBool();
     const QString path = index.data(RoleFilePath).toString();
@@ -686,24 +740,86 @@ void MCanvasGalleryWidget::onItemClicked(const QModelIndex &index)
 
 void MCanvasGalleryWidget::onItemContextMenu(const QPoint &pos)
 {
-    if (!m_mainWindow) return;
+    if (!m_mainWindow || !m_gridView) return;
     const QModelIndex index = m_gridView->indexAt(pos);
     if (!index.isValid()) return;
+    showItemMenu(index, m_gridView->viewport()->mapToGlobal(pos));
+}
+
+void MCanvasGalleryWidget::showItemMenu(const QModelIndex &index, const QPoint &globalPos)
+{
+    if (!m_mainWindow || !index.isValid()) return;
 
     const bool isBook = index.data(RoleIsSketchbook).toBool();
     const QString path = index.data(RoleFilePath).toString();
+    const QString displayTitle = index.data(Qt::DisplayRole).toString();
 
     if (isBook) {
         QMenu menu(this);
         QAction *openAct = menu.addAction(tr("Open Sketchbook"));
+        QAction *renameAct = menu.addAction(tr("Rename…"));
+        QAction *propsAct = menu.addAction(tr("Page & Book Properties…"));
+        menu.addSeparator();
         QAction *pdfAct = menu.addAction(tr("Export as PDF…"));
         QAction *webAct = menu.addAction(tr("Export Interactive Web Book…"));
+#ifndef Q_OS_ANDROID
+        QAction *folderAct = menu.addAction(tr("Show in Folder"));
+#else
+        QAction *folderAct = nullptr;
+#endif
         menu.addSeparator();
         QAction *delAct = menu.addAction(tr("Delete Sketchbook"));
 
-        QAction *chosen = menu.exec(m_gridView->viewport()->mapToGlobal(pos));
+        QAction *chosen = menu.exec(globalPos);
+        if (!chosen) return;
+
         if (chosen == openAct) {
             Q_EMIT requestOpenSketchbook(path);
+        } else if (chosen == renameAct) {
+            MCanvasSketchbookDoc doc;
+            if (!MCanvasSketchbookStore::loadSketchbook(path, &doc)) return;
+            bool ok = false;
+            const QString newTitle = QInputDialog::getText(
+                this,
+                tr("Rename Sketchbook"),
+                tr("Sketchbook Name (max 36 chars):"),
+                QLineEdit::Normal,
+                doc.cover.title,
+                &ok).trimmed().left(36);
+            if (!ok || newTitle.isEmpty() || newTitle == doc.cover.title) return;
+            doc.cover.title = newTitle;
+            QString err;
+            if (MCanvasSketchbookStore::saveSketchbook(doc, &err)) {
+                refreshLibrary();
+                MCanvasNotificationManager::instance()->notify(
+                    tr("Sketchbook Renamed"), tr("Renamed to \"%1\"").arg(newTitle), MCanvasNoticeKind::Success);
+            } else {
+                MCanvasNotificationManager::instance()->notify(
+                    tr("Rename Failed"), err, MCanvasNoticeKind::Warning);
+            }
+        } else if (chosen == propsAct) {
+            MCanvasSketchbookDoc doc;
+            if (!MCanvasSketchbookStore::loadSketchbook(path, &doc)) return;
+            MCanvasSketchbookPropertiesDialog dlg(doc, false, -1, 0, this);
+            if (dlg.exec() == QDialog::Accepted) {
+                MCanvasSketchbookDoc updated = dlg.resultDoc();
+                const QString covSrc = dlg.pendingCoverImageSourcePath();
+                if (!covSrc.isEmpty()) {
+                    QString rel;
+                    if (MCanvasSketchbookStore::importCoverImageIntoBundle(updated, covSrc, &rel)) {
+                        updated.cover.coverImageRelPath = rel;
+                    }
+                }
+                QString err;
+                if (MCanvasSketchbookStore::saveSketchbook(updated, &err)) {
+                    refreshLibrary();
+                    MCanvasNotificationManager::instance()->notify(
+                        tr("Sketchbook Updated"), tr("Saved properties for \"%1\"").arg(updated.cover.title), MCanvasNoticeKind::Success);
+                } else {
+                    MCanvasNotificationManager::instance()->notify(
+                        tr("Save Failed"), err, MCanvasNoticeKind::Warning);
+                }
+            }
         } else if (chosen == pdfAct || chosen == webAct) {
             MCanvasSketchbookDoc doc;
             if (!MCanvasSketchbookStore::loadSketchbook(path, &doc)) return;
@@ -739,9 +855,11 @@ void MCanvasGalleryWidget::onItemContextMenu(const QPoint &pos)
                     }
                 }
             }
+        } else if (folderAct && chosen == folderAct) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
         } else if (chosen == delAct) {
             if (QMessageBox::question(this, tr("Delete Sketchbook"),
-                                      tr("Permanently delete \"%1\" and its imported pages?").arg(index.data(Qt::DisplayRole).toString()))
+                                      tr("Permanently delete \"%1\" and its imported pages?").arg(displayTitle))
                 == QMessageBox::Yes) {
                 MCanvasSketchbookStore::deleteSketchbook(path);
                 refreshLibrary();
@@ -750,14 +868,116 @@ void MCanvasGalleryWidget::onItemContextMenu(const QPoint &pos)
         return;
     }
 
+    // ===== Normal Artwork Item Menu =====
+    const QFileInfo fi(path);
     QMenu menu(this);
     QAction *openAct = menu.addAction(tr("Open Artwork"));
+    QAction *renameAct = menu.addAction(tr("Rename…"));
+    QAction *dupAct = menu.addAction(tr("Duplicate"));
+#ifndef Q_OS_ANDROID
+    QAction *folderAct = menu.addAction(tr("Show in Folder"));
+#else
+    QAction *folderAct = nullptr;
+#endif
+    menu.addSeparator();
     QAction *forgetAct = menu.addAction(tr("Remove from Recents"));
-    QAction *chosen = menu.exec(m_gridView->viewport()->mapToGlobal(pos));
-    if (chosen == openAct && !path.isEmpty()) {
+    QAction *deleteAct = menu.addAction(tr("Delete File…"));
+
+    QAction *chosen = menu.exec(globalPos);
+    if (!chosen || path.isEmpty()) return;
+
+    if (chosen == openAct) {
         m_mainWindow->openDocument(path, KisMainWindow::None);
-    } else if (chosen == forgetAct && !path.isEmpty()) {
+    } else if (chosen == renameAct) {
+        bool ok = false;
+        const QString base = fi.completeBaseName();
+        const QString ext = fi.suffix();
+        const QString rawInput = QInputDialog::getText(
+            this,
+            tr("Rename Artwork"),
+            tr("New file name:"),
+            QLineEdit::Normal,
+            base,
+            &ok).trimmed();
+        if (!ok || rawInput.isEmpty()) return;
+
+        // Sanitize illegal path separators and preserve original extension if omitted
+        QString cleanName = rawInput;
+        cleanName.replace(QLatin1Char('/'), QLatin1Char('_'));
+        cleanName.replace(QLatin1Char('\\'), QLatin1Char('_'));
+        if (!ext.isEmpty() && !cleanName.endsWith(QLatin1Char('.') + ext, Qt::CaseInsensitive)) {
+            cleanName += QLatin1Char('.') + ext;
+        }
+        const QString newPath = fi.dir().filePath(cleanName);
+        if (newPath == path) return;
+        if (QFileInfo::exists(newPath)) {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Rename Failed"),
+                tr("A file named \"%1\" already exists in this folder.").arg(cleanName),
+                MCanvasNoticeKind::Warning);
+            return;
+        }
+        if (QFile::rename(path, newPath)) {
+            m_mainWindow->removeRecentFile(path);
+            const QUrl newUrl = QUrl::fromLocalFile(newPath);
+            KisPart::instance()->addRecentURLToAllMainWindows(newUrl);
+            KisRecentFileIconCache::instance()->reloadFileIcon(newUrl);
+            refreshLibrary();
+            MCanvasNotificationManager::instance()->notify(
+                tr("Artwork Renamed"), tr("Renamed to %1").arg(cleanName), MCanvasNoticeKind::Success);
+        } else {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Rename Failed"),
+                tr("Could not rename \"%1\". Check file permissions or close it first.").arg(fi.fileName()),
+                MCanvasNoticeKind::Warning);
+        }
+    } else if (chosen == dupAct) {
+        const QString base = fi.completeBaseName();
+        const QString ext = fi.suffix();
+        QString candidate;
+        for (int n = 1; n < 1000; ++n) {
+            const QString suffixTag = (n == 1) ? QStringLiteral("_copy") : QStringLiteral("_copy%1").arg(n);
+            QString fname = base + suffixTag;
+            if (!ext.isEmpty()) {
+                fname += QLatin1Char('.') + ext;
+            }
+            const QString full = fi.dir().filePath(fname);
+            if (!QFileInfo::exists(full)) {
+                candidate = full;
+                break;
+            }
+        }
+        if (!candidate.isEmpty() && QFile::copy(path, candidate)) {
+            const QUrl dupUrl = QUrl::fromLocalFile(candidate);
+            KisPart::instance()->addRecentURLToAllMainWindows(dupUrl);
+            KisRecentFileIconCache::instance()->reloadFileIcon(dupUrl);
+            refreshLibrary();
+            MCanvasNotificationManager::instance()->notify(
+                tr("Artwork Duplicated"), tr("Created %1").arg(QFileInfo(candidate).fileName()), MCanvasNoticeKind::Success);
+        } else {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Duplicate Failed"), tr("Could not duplicate \"%1\".").arg(fi.fileName()), MCanvasNoticeKind::Warning);
+        }
+    } else if (folderAct && chosen == folderAct) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(fi.absolutePath()));
+    } else if (chosen == forgetAct) {
         m_mainWindow->removeRecentFile(path);
+        refreshLibrary();
+    } else if (chosen == deleteAct) {
+        if (QMessageBox::question(this,
+                                  tr("Delete Artwork"),
+                                  tr("Permanently delete \"%1\" from disk?\n\n%2").arg(fi.fileName(), path))
+            == QMessageBox::Yes) {
+            if (QFile::remove(path)) {
+                m_mainWindow->removeRecentFile(path);
+                refreshLibrary();
+                MCanvasNotificationManager::instance()->notify(
+                    tr("Artwork Deleted"), tr("Deleted %1").arg(fi.fileName()), MCanvasNoticeKind::Info);
+            } else {
+                MCanvasNotificationManager::instance()->notify(
+                    tr("Delete Failed"), tr("Could not delete \"%1\".").arg(fi.fileName()), MCanvasNoticeKind::Warning);
+            }
+        }
     }
 }
 
@@ -772,6 +992,64 @@ void MCanvasGalleryWidget::showEvent(QShowEvent *event)
 
 bool MCanvasGalleryWidget::eventFilter(QObject *watched, QEvent *event)
 {
+    if (m_gridView && watched == m_gridView->viewport()) {
+        if (event->type() == QEvent::MouseMove) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            const QPoint pos = me->pos();
+            if (m_longPressTimer && m_longPressTimer->isActive() &&
+                (pos - m_pressPos).manhattanLength() > 12) {
+                m_longPressTimer->stop();
+            }
+            const QModelIndex idx = m_gridView->indexAt(pos);
+            QPersistentModelIndex newHover;
+            if (idx.isValid() && GalleryCardDelegate::menuButtonHitRect(m_gridView->visualRect(idx)).contains(pos)) {
+                newHover = idx;
+            }
+            if (newHover != m_hoveredMenuIndex) {
+                m_hoveredMenuIndex = newHover;
+                m_gridView->viewport()->setCursor(newHover.isValid() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+                m_gridView->viewport()->update();
+            }
+        } else if (event->type() == QEvent::Leave) {
+            if (m_hoveredMenuIndex.isValid()) {
+                m_hoveredMenuIndex = QPersistentModelIndex();
+                m_gridView->viewport()->setCursor(Qt::ArrowCursor);
+                m_gridView->viewport()->update();
+            }
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton) {
+                const QPoint pos = me->pos();
+                const QModelIndex idx = m_gridView->indexAt(pos);
+                m_longPressTriggered = false;
+                m_suppressNextClick = false;
+                if (idx.isValid()) {
+                    const QRect itemRect = m_gridView->visualRect(idx);
+                    if (GalleryCardDelegate::menuButtonHitRect(itemRect).contains(pos)) {
+                        m_suppressNextClick = true;
+                        const QRect btnRect = GalleryCardDelegate::menuButtonRect(itemRect);
+                        showItemMenu(idx, m_gridView->viewport()->mapToGlobal(btnRect.bottomRight()));
+                        return true;
+                    }
+                    m_pressIndex = idx;
+                    m_pressPos = pos;
+                    if (m_longPressTimer) {
+                        m_longPressTimer->start();
+                    }
+                }
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            if (m_longPressTimer) {
+                m_longPressTimer->stop();
+            }
+            if (m_longPressTriggered) {
+                m_longPressTriggered = false;
+                m_suppressNextClick = true;
+                return true;
+            }
+        }
+    }
+
 #ifndef Q_OS_ANDROID
     if (watched == m_headerBar && m_mainWindow) {
         if (event->type() == QEvent::MouseButtonDblClick) {

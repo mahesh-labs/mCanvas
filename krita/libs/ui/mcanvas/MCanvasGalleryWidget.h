@@ -11,6 +11,8 @@
 #include <QIcon>
 #include <QImage>
 #include <QList>
+#include <QPersistentModelIndex>
+#include <QPoint>
 #include <QWidget>
 
 class KisMainWindow;
@@ -19,6 +21,7 @@ class QListView;
 class QModelIndex;
 class QPushButton;
 class QStandardItemModel;
+class QTimer;
 
 /**
  * Clean, mobile-friendly Artwork & Sketchbook Gallery replacing Krita's Welcome Page
@@ -47,6 +50,7 @@ private Q_SLOTS:
     void onNewSketchbookClicked();
     void onItemClicked(const QModelIndex &index);
     void onItemContextMenu(const QPoint &pos);
+    void showItemMenu(const QModelIndex &index, const QPoint &globalPos);
     void onRecentModelDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight);
     void rebuildUnifiedModel();
     void setFilterMode(int mode); // 0=All, 1=Sketchbooks, 2=Artworks
@@ -69,6 +73,14 @@ private:
     QList<MCanvasSketchbookSummary> m_sketchbooks;
     QHash<QString, QImage> m_coverImageCache;
     QHash<QString, QIcon> m_artworkThumbCache;
+
+    // Touch long-press & card "..." menu button interaction
+    QTimer *m_longPressTimer {nullptr};
+    QPersistentModelIndex m_pressIndex;
+    QPersistentModelIndex m_hoveredMenuIndex;
+    QPoint m_pressPos;
+    bool m_longPressTriggered {false};
+    bool m_suppressNextClick {false};
 };
 
 #endif // MCANVAS_GALLERY_WIDGET_H

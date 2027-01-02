@@ -4,11 +4,13 @@
 
 #include "MCanvasNewCanvasDialog.h"
 #include "MCanvasIcons.h"
+#include "MCanvasSketchbookExport.h"
 #include "MCanvasTheme.h"
 
 #include "KisDocument.h"
 #include "KisPart.h"
 #include "dialogs/KisDlgCreateNewDocument.h"
+#include "kis_annotation.h"
 #include "kis_clipboard.h"
 #include "kis_config.h"
 #include "kis_image.h"
@@ -23,6 +25,7 @@
 #include <KoColorSpaceRegistry.h>
 
 #include <QButtonGroup>
+#include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -362,6 +365,48 @@ MCanvasNewCanvasDialog::MCanvasNewCanvasDialog(QWidget *parent)
     bgRow->addWidget(m_bgOpacitySlider, 1);
     bgRow->addWidget(m_bgOpacityLabel);
 
+    // Quick Sketchbook Paper Stock Swatches right inside New Canvas -> Content
+    auto *paperSwatchesRow = new QHBoxLayout();
+    paperSwatchesRow->setSpacing(6);
+    const QList<QPair<QString, QColor>> paperSwatches = {
+        {tr("Pure White"),    QColor("#FFFFFF")},
+        {tr("Natural White"), QColor("#FAF9F6")},
+        {tr("Warm Cream"),    QColor("#F4EFE6")},
+        {tr("Aged Ivory"),    QColor("#EAE0CC")},
+        {tr("Kraft Tan"),     QColor("#D6BE99")},
+        {tr("Toned Gray"),    QColor("#CFCFD4")},
+        {tr("Charcoal"),      QColor("#1E1E26")},
+    };
+    for (const auto &sw : paperSwatches) {
+        auto *b = new QPushButton(contentCard);
+        b->setToolTip(sw.first);
+        b->setFixedSize(24, 24);
+        b->setStyleSheet(QStringLiteral(
+            "QPushButton { background:%1; border:2px solid rgba(255,255,255,60); border-radius:12px; }"
+            "QPushButton:hover { border-color:#FFFFFF; }").arg(sw.second.name()));
+        connect(b, &QPushButton::clicked, this, [this, col = sw.second]() {
+            m_bgColor = col;
+            m_bgColorBtn->setStyleSheet(QStringLiteral(
+                "background-color: %1; border-radius: 8px; border: 1px solid rgba(255,255,255,60);")
+                .arg(m_bgColor.name()));
+            m_bgOpacitySlider->setValue(100);
+        });
+        paperSwatchesRow->addWidget(b);
+    }
+    paperSwatchesRow->addStretch(1);
+
+    m_paperTemplateCombo = new QComboBox(contentCard);
+    m_paperTemplateCombo->addItem(tr("Blank Paper"), int(MCanvasPaperTemplate::Blank));
+    m_paperTemplateCombo->addItem(tr("Dot Grid"), int(MCanvasPaperTemplate::DotGrid));
+    m_paperTemplateCombo->addItem(tr("Graph Grid"), int(MCanvasPaperTemplate::SquareGrid));
+    m_paperTemplateCombo->addItem(tr("Ruled Lined"), int(MCanvasPaperTemplate::Lined));
+    m_paperTemplateCombo->addItem(tr("Isometric Grid"), int(MCanvasPaperTemplate::Isometric));
+    m_paperTemplateCombo->addItem(tr("Storyboard 2×2"), int(MCanvasPaperTemplate::Storyboard2x2));
+    m_paperTemplateCombo->addItem(tr("Comic 3-Panel"), int(MCanvasPaperTemplate::Comic3Panel));
+
+    m_paperGrainCheck = new QCheckBox(tr("Subtle paper grain / tooth texture"), contentCard);
+    m_paperGrainCheck->setChecked(false);
+
     m_descEdit = new QLineEdit(contentCard);
     m_descEdit->setPlaceholderText(tr("Optional artwork notes…"));
 
@@ -369,6 +414,9 @@ MCanvasNewCanvasDialog::MCanvasNewCanvasDialog(QWidget *parent)
     contentForm->addRow(tr("Initial Layers"), m_layersSpin);
     contentForm->addRow(tr("Background Mode"), m_bgStyleCombo);
     contentForm->addRow(tr("Color & Opacity"), bgRow);
+    contentForm->addRow(tr("Paper Stock"), paperSwatchesRow);
+    contentForm->addRow(tr("Paper Template"), m_paperTemplateCombo);
+    contentForm->addRow(QString(), m_paperGrainCheck);
     contentForm->addRow(tr("Description"), m_descEdit);
 
     contentLayout->addWidget(contentCard);
@@ -840,6 +888,55 @@ void MCanvasNewCanvasDialog::onCreateCanvas()
                   m_layersSpin->value(),
                   m_descEdit->text(),
                   m_dpiSpin->value() / 72.0);
+
+    // If user chose sketchbook paper grain or a paper template, generate the locked Paper Background layer & persist metadata
+    const MCanvasPaperTemplate tpl = m_paperTemplateCombo
+        ? static_cast<MCanvasPaperTemplate>(qBound(0, m_paperTemplateCombo->currentData().toInt(), 6))
+        : MCanvasPaperTemplate::Blank;
+    const bool wantGrain = m_paperGrainCheck && m_paperGrainCheck->isChecked();
+    if (KisImageSP img = doc->image()) {
+        QJsonObject meta;
+        meta.insert(QStringLiteral("enablePaperLayer"), bg.alpha() > 0);
+        meta.insert(QStringLiteral("paperColor"), m_bgColor.name());
+        meta.insert(QStringLiteral("paperGrain"), wantGrain);
+        meta.insert(QStringLiteral("paperTemplate"), int(tpl));
+        meta.insert(QStringLiteral("unitIndex"), m_unitCombo ? m_unitCombo->currentIndex() : 0);
+        img->addAnnotation(new KisAnnotation(QStringLiteral("mcanvas-page-props"),
+                                             QStringLiteral("mCanvas Page Properties"),
+                                             QJsonDocument(meta).toJson(QJsonDocument::Compact)));
+
+        if (bg.alpha() > 0 && (wantGrain || tpl != MCanvasPaperTemplate::Blank) && img->root()) {
+            MCanvasSketchbookDoc tmpBook;
+            tmpBook.pageWidthPx = img->width();
+            tmpBook.pageHeightPx = img->height();
+            tmpBook.paperColor = m_bgColor;
+            tmpBook.paperGrain = wantGrain;
+            tmpBook.roundedCorners = false;
+            MCanvasSketchbookPage tmpPg;
+            tmpPg.id = QStringLiteral("new_doc_page");
+            tmpPg.useCustomBg = true;
+            tmpPg.customBgColor = m_bgColor;
+            tmpPg.showPaperGrain = wantGrain;
+            tmpPg.paperTemplate = tpl;
+            tmpBook.pages.append(tmpPg);
+
+            const QImage bgImg = MCanvasSketchbookRender::renderPageBackgroundImage(
+                tmpBook, 0, QSize(img->width(), img->height()));
+
+            KisPaintLayerSP paperLayer = new KisPaintLayer(img, QStringLiteral("Paper Background"), OPACITY_OPAQUE_U8);
+            paperLayer->paintDevice()->convertFromQImage(bgImg, nullptr);
+            paperLayer->setUserLocked(true);
+            img->addNode(paperLayer, img->root(), KisNodeSP());
+
+            // Hide default plain solid Background layer if created above our textured/templated Paper Background
+            for (KisNodeSP ch = img->root()->firstChild(); ch; ch = ch->nextSibling()) {
+                if (ch.data() != paperLayer.data() && (ch->name() == QStringLiteral("Background") || ch->name() == i18n("Background"))) {
+                    ch->setVisible(false);
+                }
+            }
+            img->refreshGraphAsync();
+        }
+    }
 
     KisConfig cfg(false);
     cfg.setNumDefaultLayers(m_layersSpin->value());
