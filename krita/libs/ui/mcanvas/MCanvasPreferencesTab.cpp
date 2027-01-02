@@ -7,6 +7,9 @@
 #include "MCanvasNotifications.h"
 #include "MCanvasUpdater.h"
 
+#include "kis_config.h"
+#include "kis_config_notifier.h"
+
 #include <KConfigGroup>
 #include <KSharedConfig>
 
@@ -171,6 +174,66 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
     accentLayout->addWidget(m_accentHexLabel);
     accentLayout->addStretch(1);
     appearForm->addRow(tr("Accent Color"), accentWrap);
+
+    // Canvas Surround Background Color + Custom picker + Reset to Default (#808080)
+    auto *cbgWrap = new QWidget(appearCard);
+    auto *cbgLayout = new QHBoxLayout(cbgWrap);
+    cbgLayout->setContentsMargins(0, 0, 0, 0);
+    cbgLayout->setSpacing(8);
+
+    const QList<QPair<QColor, QString>> bgSwatches = {
+        {QColor(128, 128, 128), tr("Default Grey (#808080)")},
+        {QColor(QStringLiteral("#52525B")), tr("Mid Graphite (#52525B)")},
+        {QColor(QStringLiteral("#27272A")), tr("Dark Studio (#27272A)")},
+        {QColor(QStringLiteral("#16161C")), tr("Obsidian (#16161C)")},
+        {QColor(QStringLiteral("#000000")), tr("Pure Black (#000000)")},
+        {QColor(QStringLiteral("#D6D3CD")), tr("Warm Light (#D6D3CD)")},
+    };
+    for (const auto &entry : bgSwatches) {
+        auto *sw = new QPushButton(cbgWrap);
+        sw->setFixedSize(28, 28);
+        sw->setCursor(Qt::PointingHandCursor);
+        sw->setToolTip(entry.second);
+        sw->setProperty("swatchHex", entry.first.name());
+        connect(sw, &QPushButton::clicked, this, [this, c = entry.first]() {
+            m_canvasBgColor = c;
+            m_canvasBgDirty = true;
+            updateCanvasBgVisuals();
+            updateLivePreviewCard();
+        });
+        m_canvasBgSwatchButtons.append(sw);
+        cbgLayout->addWidget(sw);
+    }
+
+    m_customCanvasBgBtn = new QPushButton(tr("Custom…"), cbgWrap);
+    m_customCanvasBgBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(m_customCanvasBgBtn, &QPushButton::clicked, this, [this]() {
+        const QColor chosen = QColorDialog::getColor(m_canvasBgColor, this, tr("Choose Canvas Background Color"));
+        if (chosen.isValid()) {
+            m_canvasBgColor = chosen;
+            m_canvasBgDirty = true;
+            updateCanvasBgVisuals();
+            updateLivePreviewCard();
+        }
+    });
+    cbgLayout->addWidget(m_customCanvasBgBtn);
+
+    m_resetCanvasBgBtn = new QPushButton(tr("Reset Default"), cbgWrap);
+    m_resetCanvasBgBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    m_resetCanvasBgBtn->setToolTip(tr("Reset canvas background back to default neutral grey (#808080)"));
+    connect(m_resetCanvasBgBtn, &QPushButton::clicked, this, [this]() {
+        m_canvasBgColor = KisConfig(true).canvasBorderColor(true);
+        m_canvasBgDirty = true;
+        updateCanvasBgVisuals();
+        updateLivePreviewCard();
+    });
+    cbgLayout->addWidget(m_resetCanvasBgBtn);
+
+    m_canvasBgHexLabel = new QLabel(cbgWrap);
+    m_canvasBgHexLabel->setStyleSheet(QStringLiteral("color: #AEAEB2; font-family: monospace; font-size: 12px;"));
+    cbgLayout->addWidget(m_canvasBgHexLabel);
+    cbgLayout->addStretch(1);
+    appearForm->addRow(tr("Canvas Background"), cbgWrap);
 
     // Box Curve Radius (0 = sharp square, 24 = full capsule pill)
     auto *radRow = new QHBoxLayout();
@@ -349,6 +412,10 @@ void MCanvasPreferencesTab::loadFromConfig(const MCanvasTheme::StyleConfig &styl
     m_accentColor = style.accentColor.isValid() ? style.accentColor : QColor(QStringLiteral("#3B82F6"));
     updateAccentVisuals();
 
+    m_canvasBgColor = KisConfig(true).canvasBorderColor(false);
+    m_canvasBgDirty = false;
+    updateCanvasBgVisuals();
+
     m_radiusSlider->setValue(qBound(0, style.boxRadius, 28));
     m_radiusValueLabel->setText(QStringLiteral("%1 px").arg(m_radiusSlider->value()));
 
@@ -401,6 +468,25 @@ void MCanvasPreferencesTab::updateAccentVisuals()
     }
 }
 
+void MCanvasPreferencesTab::updateCanvasBgVisuals()
+{
+    const QString activeHex = m_canvasBgColor.name().toLower();
+    const QColor defaultGray = KisConfig(true).canvasBorderColor(true);
+    for (QPushButton *sw : m_canvasBgSwatchButtons) {
+        const QString hex = sw->property("swatchHex").toString().toLower();
+        const bool selected = (hex == activeHex);
+        sw->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: %1; border-radius: 14px; border: %2; min-width: 28px; min-height: 28px; padding: 0px; }")
+            .arg(hex, selected ? QStringLiteral("3px solid #FFFFFF") : QStringLiteral("1px solid rgba(255,255,255,70)")));
+    }
+    if (m_canvasBgHexLabel) {
+        m_canvasBgHexLabel->setText(m_canvasBgColor.name().toUpper());
+    }
+    if (m_resetCanvasBgBtn) {
+        m_resetCanvasBgBtn->setEnabled(m_canvasBgColor != defaultGray);
+    }
+}
+
 void MCanvasPreferencesTab::updateLivePreviewCard()
 {
     if (m_loading || !m_previewCanvas || !m_previewPill) {
@@ -421,7 +507,9 @@ void MCanvasPreferencesTab::updateLivePreviewCard()
     const bool isLight = (cfg.themeMode == MCanvasTheme::StudioLight);
     const bool isOled = (cfg.themeMode == MCanvasTheme::OledBlack);
 
-    const QString canvasBg = isLight ? QStringLiteral("#E5E7EB") : (isOled ? QStringLiteral("#000000") : QStringLiteral("#111116"));
+    const QString canvasBg = m_canvasBgColor.isValid()
+                                 ? m_canvasBgColor.name()
+                                 : (isLight ? QStringLiteral("#E5E7EB") : (isOled ? QStringLiteral("#000000") : QStringLiteral("#111116")));
     const QString pillBg = isLight
                                ? QStringLiteral("rgba(255, 255, 255, %1)").arg(alpha)
                                : (isOled ? QStringLiteral("rgba(10, 10, 14, %1)").arg(alpha)
@@ -477,6 +565,12 @@ void MCanvasPreferencesTab::save()
     }
     grp.sync();
 
+    if (m_canvasBgDirty && m_canvasBgColor.isValid()) {
+        KisConfig(false).setCanvasBorderColor(m_canvasBgColor);
+        KisConfigNotifier::instance()->notifyConfigChanged();
+        m_canvasBgDirty = false;
+    }
+
     // Defer the single global stylesheet update until AFTER KisDlgPreferences closes
     // so Qt does not re-polish ~1,500 hidden preference-dialog widgets!
     QTimer::singleShot(0, qApp, [cfg]() {
@@ -493,6 +587,10 @@ void MCanvasPreferencesTab::revert()
 void MCanvasPreferencesTab::setDefault()
 {
     loadFromConfig(MCanvasTheme::defaultConfig(), true, 60, 1);
+    m_canvasBgColor = KisConfig(true).canvasBorderColor(true);
+    m_canvasBgDirty = true;
+    updateCanvasBgVisuals();
+    updateLivePreviewCard();
     if (m_autoUpdateCheck) m_autoUpdateCheck->setChecked(true);
     if (m_remoteNotifCheck) m_remoteNotifCheck->setChecked(true);
 }

@@ -42,9 +42,12 @@ private:
                         int timelineThumbMode);
     void updateLivePreviewCard();
     void updateAccentVisuals();
+    void updateCanvasBgVisuals();
     MCanvasTheme::StyleConfig currentStyleConfig() const;
 
     QColor m_accentColor {QColor(QStringLiteral("#3B82F6"))};
+    QColor m_canvasBgColor {QColor(128, 128, 128)};
+    bool m_canvasBgDirty {false};
     bool m_loading {false};
 
     // Instant local preview widgets (<0.1ms update, no global qApp repolish!)
@@ -59,6 +62,11 @@ private:
     QList<QPushButton *> m_swatchButtons;
     QPushButton *m_customAccentBtn {nullptr};
     QLabel *m_accentHexLabel {nullptr};
+
+    QList<QPushButton *> m_canvasBgSwatchButtons;
+    QPushButton *m_customCanvasBgBtn {nullptr};
+    QPushButton *m_resetCanvasBgBtn {nullptr};
+    QLabel *m_canvasBgHexLabel {nullptr};
 
     QSlider *m_radiusSlider {nullptr};
     QLabel *m_radiusValueLabel {nullptr};
