@@ -643,6 +643,9 @@ void MCanvasOverlay::buildTopPills()
         connect(saveNow, &QAction::triggered, this, [this]() {
             performAutoSave(true);
         });
+        if (QAction *saveAsAct = findAction(QStringLiteral("file_save_as"))) {
+            menu.addAction(saveAsAct);
+        }
         if (QAction *exportAct = findAction(QStringLiteral("file_export_file"))) {
             menu.addAction(exportAct);
         }
@@ -2059,15 +2062,18 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
             QTimer::singleShot(3000, this, [this]() { performAutoSave(false); });
             return;
         }
+        if (!doc->isModified()) {
+            return;
+        }
     }
 
-    if (!doc->isModified() || doc->isAutosaving() || !doc->isReadWrite()) {
+    if (doc->isSaving() || doc->isAutosaving() || !doc->isReadWrite()) {
         return;
     }
 
     if (m_autoSaveDot) {
         m_autoSaveDot->setStyleSheet(QStringLiteral("background-color: #F59E0B; border-radius: 4px;"));
-        m_autoSaveDot->setToolTip(tr("Auto-saving…"));
+        m_autoSaveDot->setToolTip(tr("Saving…"));
     }
 
     // Never bake our temporary Grayscale Value Check adjustment layer into saved artwork!
@@ -2077,7 +2083,8 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
     }
 
     bool ok = false;
-    if (!doc->path().isEmpty()) {
+    QString savedTargetPath = doc->path();
+    if (!savedTargetPath.isEmpty()) {
         ok = doc->save(false, nullptr);
     } else {
         const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
@@ -2104,17 +2111,36 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
         }
         const QString stem = sanitizeFileName(doc->caption());
         const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
-        const QString targetPath = mcanvasDir.filePath(QStringLiteral("%1_%2.kra").arg(stem, stamp));
-        ok = doc->saveAs(targetPath, "application/x-krita", false);
+        savedTargetPath = mcanvasDir.filePath(QStringLiteral("%1_%2.kra").arg(stem, stamp));
+        ok = doc->saveAs(savedTargetPath, "application/x-krita", false);
+    }
+
+    if (forceNow) {
+        doc->waitForSavingToComplete();
     }
 
     if (ok) {
-        m_lastAutoSaveText = tr("Auto-saved at %1").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+        m_lastAutoSaveText = tr("Saved at %1").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+        if (forceNow) {
+            const QString fname = QFileInfo(doc->path().isEmpty() ? savedTargetPath : doc->path()).fileName();
+            MCanvasNotificationManager::instance()->notify(
+                tr("Artwork Saved"),
+                fname.isEmpty() ? tr("Saved successfully.") : tr("Saved to %1").arg(fname),
+                MCanvasNoticeKind::Success);
+        }
+    } else if (forceNow) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Save Failed"),
+            tr("Could not save document. Try Save As… to pick another folder."),
+            MCanvasNoticeKind::Warning);
     }
+
     if (hadValueCheck) {
         toggleGrayscaleValueCheck();
     }
     updateDocumentPill();
+    // Refresh pill again briefly after background async save clears modified flag
+    QTimer::singleShot(400, this, &MCanvasOverlay::updateDocumentPill);
 }
 
 void MCanvasOverlay::setMinimalMode(bool enabled)
@@ -3034,9 +3060,7 @@ void MCanvasOverlay::openSketchbookPageInStudio(const MCanvasSketchbookDoc &book
     m_paintingBookKraAbsPath = kraAbsPath;
     m_paintingBookKraRelPath = kraRel;
 
-    if (m_sketchbookWidget) {
-        m_sketchbookWidget->hide();
-    }
+    QApplication::setOverrideCursor(Qt::WaitCursor);
 
     auto appendPageItemLayers = [&](KisImageSP img, const QSet<QString> &existingLayerNames) -> int {
         if (!img || !img->root()) return 0;
@@ -3140,60 +3164,97 @@ void MCanvasOverlay::openSketchbookPageInStudio(const MCanvasSketchbookDoc &book
         builder->saveAs(kraAbsPath, "application/x-krita", false);
         builder->waitForSavingToComplete();
     } else {
-        // Reopening an existing painted page: append any newly-added sketchbook items into the .kra
-        // offscreen if needed, or directly after opening.
-    }
-
-    m_mainWindow->openDocument(kraAbsPath, KisMainWindow::None);
-
-    // If this was an already-existing .kra and the user added new elements on the sketchbook page,
-    // append those newly-added items cleanly once the document & KisShapeController are ready.
-    if (KisView *v = m_mainWindow->activeView()) {
-        if (KisImageSP img = v->image()) {
-            QSet<QString> existing;
-            if (KisNodeSP root = img->root()) {
-                for (int i = 0; i < int(root->childCount()); ++i) {
-                    if (KisNodeSP ch = root->at(i)) existing.insert(ch->name());
-                }
+        // Reopening an existing painted page: sync any newly-added sketchbook items into the .kra
+        // cleanly offscreen BEFORE opening in KisMainWindow so KisShapeController loads every layer!
+        const QString paintedSelfId = QStringLiteral("painted_%1").arg(pg.id);
+        bool hasPotentialNewItems = false;
+        for (const MCanvasSketchbookItem &it : pg.items) {
+            if (it.id != paintedSelfId) {
+                hasPotentialNewItems = true;
+                break;
             }
-            const int newlyAdded = appendPageItemLayers(img, existing);
-            if (newlyAdded > 0) {
-                importedLayerCount += newlyAdded;
-                if (img->root()) {
-                    KisPaintLayerSP drawLayer = new KisPaintLayer(img, tr("Paint Layer"), OPACITY_OPAQUE_U8);
-                    img->addNode(drawLayer, img->root(), img->root()->lastChild());
-                }
-                img->refreshGraphAsync();
-            }
-
-            // Safely activate the top unlocked Paint Layer on the next event-loop tick once KoShapeLayers exist
-            QPointer<KisView> safeView(v);
-            QTimer::singleShot(60, this, [this, safeView]() {
-                if (m_destroying || !safeView || !safeView->document() || !safeView->image() || !safeView->image()->root()) {
-                    return;
-                }
-                KisNodeSP root = safeView->image()->root();
-                KisNodeSP target;
-                for (int i = int(root->childCount()) - 1; i >= 0; --i) {
-                    KisNodeSP ch = root->at(i);
-                    if (ch && !ch->userLocked() && safeView->document()->shapeForNode(ch)) {
-                        target = ch;
-                        break;
+        }
+        if (hasPotentialNewItems) {
+            QScopedPointer<KisDocument> updater(KisPart::instance()->createDocument());
+            updater->setFileBatchMode(true);
+            if (updater->openPath(kraAbsPath, KisDocument::DontAddToRecent)) {
+                if (KisImageSP img = updater->image()) {
+                    QSet<QString> existing;
+                    if (KisNodeSP root = img->root()) {
+                        for (int i = 0; i < int(root->childCount()); ++i) {
+                            if (KisNodeSP ch = root->at(i)) existing.insert(ch->name());
+                        }
+                    }
+                    const int newlyAdded = appendPageItemLayers(img, existing);
+                    if (newlyAdded > 0) {
+                        importedLayerCount += newlyAdded;
+                        if (img->root()) {
+                            KisPaintLayerSP drawLayer = new KisPaintLayer(img, tr("Paint Layer"), OPACITY_OPAQUE_U8);
+                            img->addNode(drawLayer, img->root(), img->root()->lastChild());
+                        }
+                        img->refreshGraphAsync();
+                        img->waitForDone();
+                        updater->saveAs(kraAbsPath, "application/x-krita", false);
+                        updater->waitForSavingToComplete();
                     }
                 }
-                if (target && m_mainWindow && m_mainWindow->viewManager() && m_mainWindow->viewManager()->nodeManager()) {
-                    m_mainWindow->viewManager()->nodeManager()->slotNonUiActivatedNode(target);
-                }
-            });
+            }
         }
     }
 
+    // Open the fully-prepared multi-layer .kra via Krita's standard loader, then reveal the canvas!
+    m_mainWindow->showWelcomeScreen(false);
+    const bool opened = m_mainWindow->openDocument(kraAbsPath, KisMainWindow::None);
+    QApplication::restoreOverrideCursor();
+
+    if (!opened) {
+        m_paintingBookPageIndex = -1;
+        m_paintingBookKraAbsPath.clear();
+        m_paintingBookKraRelPath.clear();
+        MCanvasNotificationManager::instance()->notify(
+            tr("Could Not Open Page"),
+            tr("Failed to open %1 for painting.").arg(QFileInfo(kraAbsPath).fileName()),
+            MCanvasNoticeKind::Warning);
+        return;
+    }
+
+    if (m_sketchbookWidget) {
+        m_sketchbookWidget->hide();
+    }
     if (m_returnToBookBtn) {
         m_returnToBookBtn->show();
         if (m_leftPill) m_leftPill->adjustSize();
     }
     syncChromeState();
     updateGeometry();
+
+    // Once the canvas finishes its initial layout & KisShapeController sync, fit the full page nicely & activate top Paint Layer!
+    QTimer::singleShot(120, this, [this]() {
+        if (m_destroying || !m_mainWindow) return;
+        hideLegacyDesktopChrome();
+        syncChromeState();
+        updateGeometry();
+        if (QAction *fitAct = findAction(QStringLiteral("zoom_to_fit"))) {
+            fitAct->trigger();
+        }
+        if (KisView *v = m_mainWindow->activeView()) {
+            if (v->document() && v->image() && v->image()->root()) {
+                KisNodeSP root = v->image()->root();
+                KisNodeSP target;
+                for (int i = int(root->childCount()) - 1; i >= 0; --i) {
+                    KisNodeSP ch = root->at(i);
+                    if (ch && !ch->userLocked() && v->document()->shapeForNode(ch)) {
+                        target = ch;
+                        break;
+                    }
+                }
+                if (target && m_mainWindow->viewManager() && m_mainWindow->viewManager()->nodeManager()) {
+                    m_mainWindow->viewManager()->nodeManager()->slotNonUiActivatedNode(target);
+                }
+            }
+        }
+    });
+
     MCanvasNotificationManager::instance()->notify(
         tr("Painting Sketchbook Page %1").arg(pageIndex + 1),
         importedLayerCount > 0
@@ -3208,6 +3269,7 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
 {
     if (m_paintingBookPageIndex < 0 || !m_mainWindow) return;
 
+    QApplication::setOverrideCursor(Qt::WaitCursor);
     removeValueCheckLayerIfPresent(false);
     QImage flattened;
     KisView *activeV = m_mainWindow->activeView();
@@ -3262,13 +3324,7 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
     closePopover();
     closeTimelineDrawer();
 
-    // Close the painted subwindow via QMdiArea (exact safe path used by KisMainWindow::slotFileCloseAll)
-    if (QMdiArea *mdi = m_mainWindow->findChild<QMdiArea *>()) {
-        if (QMdiSubWindow *sub = mdi->activeSubWindow()) {
-            sub->close();
-        }
-    }
-
+    // Bring 3D Sketchbook Studio back immediately before closing the painted subwindow cleanly on next tick
     if (m_sketchbookWidget && m_sketchbookWidget->hasOpenSketchbook()) {
         if (!flattened.isNull()) {
             m_sketchbookWidget->applyPaintedPageImage(pgIdx, relPath, flattened);
@@ -3278,6 +3334,19 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
         m_sketchbookWidget->raise();
     }
     syncChromeState();
+    QApplication::restoreOverrideCursor();
+
+    QPointer<QMdiSubWindow> subToClose;
+    if (QMdiArea *mdi = m_mainWindow->findChild<QMdiArea *>()) {
+        subToClose = mdi->activeSubWindow();
+    }
+    if (subToClose) {
+        QTimer::singleShot(0, this, [subToClose]() {
+            if (subToClose) {
+                subToClose->close();
+            }
+        });
+    }
 }
 
 void MCanvasOverlay::sampleCanvasColorAtGlobalPos(const QPoint &globalPos)

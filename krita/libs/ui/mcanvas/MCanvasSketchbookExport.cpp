@@ -196,33 +196,61 @@ static void paintCoverInterior(QPainter &painter,
         painter.fillRect(QRectF(coverRect.left(), coverRect.top(), spineW, coverRect.height()), spGrad);
     }
 
-    // Title & Subtitle typography
+    // Title & Subtitle typography — multi-line wrapped & auto-fitted so complete text is ALWAYS visible (never elided!)
     const qreal leftInset = verticalBinding ? coverRect.width() * 0.09 : coverRect.width() * 0.14;
-    const qreal rightInset = showElasticBand && !verticalBinding ? coverRect.width() * 0.17 : coverRect.width() * 0.10;
+    const qreal rightInset = showElasticBand && !verticalBinding ? coverRect.width() * 0.19 : coverRect.width() * 0.10;
     const qreal textW = qMax(24.0, coverRect.width() - leftInset - rightInset);
     const qreal titleTop = coverImage.isNull()
-                               ? coverRect.top() + coverRect.height() * 0.34
-                               : (coverImageFit == 1
-                                      ? coverRect.top() + coverRect.height() * 0.70
-                                      : coverRect.top() + coverRect.height() * 0.70);
+                               ? coverRect.top() + coverRect.height() * 0.30
+                               : coverRect.top() + coverRect.height() * 0.67;
+    const qreal bottomLimit = verticalBinding && showElasticBand
+                                  ? (coverRect.bottom() - coverRect.height() * 0.15)
+                                  : (coverRect.bottom() - coverRect.height() * 0.06);
+    const qreal availH = qMax(24.0, bottomLimit - titleTop);
 
-    const qreal titlePx = qBound(10.0, coverRect.width() * 0.095, 42.0);
-    painter.setFont(coverFontForStyle(fontStyle, titlePx, true));
-    painter.setPen(textColor);
-    const QRectF titleBox(coverRect.left() + leftInset, titleTop, textW, coverRect.height() * 0.16);
     const QString cleanTitle = title.trimmed().isEmpty() ? QStringLiteral("Sketchbook") : title.trimmed();
-    painter.drawText(titleBox, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
-                     painter.fontMetrics().elidedText(cleanTitle, Qt::ElideRight, int(textW * 1.9)));
+    const QString cleanSub = subtitle.trimmed();
+    const int wrapFlags = Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap;
 
-    if (!subtitle.trimmed().isEmpty()) {
-        const qreal subPx = qBound(8.0, coverRect.width() * 0.052, 20.0);
-        painter.setFont(coverFontForStyle(fontStyle, subPx, false));
+    // Auto-scale title font down slightly if needed so every single character fits without clipping
+    qreal titlePx = qBound(10.0, coverRect.width() * 0.095, 42.0);
+    const qreal titleMaxH = cleanSub.isEmpty() ? availH : (availH * 0.62);
+    QRectF measuredTitle;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        painter.setFont(coverFontForStyle(fontStyle, titlePx, true));
+        measuredTitle = painter.fontMetrics().boundingRect(
+            QRect(0, 0, qMax(16, int(textW)), 2000), wrapFlags, cleanTitle);
+        if (measuredTitle.height() <= titleMaxH || titlePx <= 9.0) {
+            break;
+        }
+        titlePx *= 0.88;
+    }
+
+    painter.setPen(textColor);
+    const QRectF titleBox(coverRect.left() + leftInset, titleTop, textW, qMin(titleMaxH + 4.0, availH));
+    painter.drawText(titleBox, wrapFlags, cleanTitle);
+
+    if (!cleanSub.isEmpty()) {
+        const qreal gap = qBound(3.0, coverRect.height() * 0.015, 8.0);
+        const qreal subTop = titleTop + qMin(measuredTitle.height(), titleMaxH) + gap;
+        const qreal subMaxH = qMax(12.0, bottomLimit - subTop);
+
+        qreal subPx = qBound(7.5, coverRect.width() * 0.052, 20.0);
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            painter.setFont(coverFontForStyle(fontStyle, subPx, false));
+            const QRectF measuredSub = painter.fontMetrics().boundingRect(
+                QRect(0, 0, qMax(16, int(textW)), 2000), wrapFlags, cleanSub);
+            if (measuredSub.height() <= subMaxH || subPx <= 7.0) {
+                break;
+            }
+            subPx *= 0.88;
+        }
+
         QColor subCol = textColor;
-        subCol.setAlpha(185);
+        subCol.setAlpha(195);
         painter.setPen(subCol);
-        const QRectF subBox(coverRect.left() + leftInset, titleBox.bottom() + 2.0, textW, coverRect.height() * 0.10);
-        painter.drawText(subBox, Qt::AlignLeft | Qt::AlignTop,
-                         painter.fontMetrics().elidedText(subtitle.trimmed(), Qt::ElideRight, int(textW)));
+        const QRectF subBox(coverRect.left() + leftInset, subTop, textW, subMaxH + 4.0);
+        painter.drawText(subBox, wrapFlags, cleanSub);
     }
 
     // Moleskine elastic closure strap

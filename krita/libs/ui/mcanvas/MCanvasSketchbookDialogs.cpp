@@ -481,21 +481,54 @@ MCanvasSketchbookPropertiesDialog::MCanvasSketchbookPropertiesDialog(const MCanv
     covForm->setContentsMargins(14, 14, 14, 14);
     covForm->setSpacing(10);
 
-    m_titleEdit = new QLineEdit(m_doc.cover.title, covCard);
-    m_titleEdit->setPlaceholderText(tr("Sketchbook Title…"));
-    connect(m_titleEdit, &QLineEdit::textChanged, this, [this](const QString &t) {
-        m_doc.cover.title = t;
-        updateSummaryAndPreview();
-    });
-    covForm->addRow(tr("Title"), m_titleEdit);
+    constexpr int kMaxTitleChars = 36;
+    constexpr int kMaxSubtitleChars = 60;
 
-    m_subtitleEdit = new QLineEdit(m_doc.cover.subtitle, covCard);
-    m_subtitleEdit->setPlaceholderText(tr("Author, Vol. 1, 2027… (optional)"));
-    connect(m_subtitleEdit, &QLineEdit::textChanged, this, [this](const QString &t) {
-        m_doc.cover.subtitle = t;
+    auto *titleWrap = new QWidget(covCard);
+    auto *titleLay = new QHBoxLayout(titleWrap);
+    titleLay->setContentsMargins(0, 0, 0, 0);
+    titleLay->setSpacing(8);
+    m_titleEdit = new QLineEdit(m_doc.cover.title.left(kMaxTitleChars), titleWrap);
+    m_titleEdit->setMaxLength(kMaxTitleChars);
+    m_titleEdit->setPlaceholderText(tr("Sketchbook Title (max %1 chars)…").arg(kMaxTitleChars));
+    auto *titleCountLbl = new QLabel(QStringLiteral("%1 / %2").arg(m_titleEdit->text().length()).arg(kMaxTitleChars), titleWrap);
+    titleCountLbl->setFixedWidth(48);
+    titleCountLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    titleCountLbl->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 11px; font-weight: 600; background: transparent;"));
+    connect(m_titleEdit, &QLineEdit::textChanged, this, [this, titleCountLbl](const QString &t) {
+        m_doc.cover.title = t;
+        titleCountLbl->setText(QStringLiteral("%1 / %2").arg(t.length()).arg(kMaxTitleChars));
+        titleCountLbl->setStyleSheet(t.length() >= kMaxTitleChars - 4
+            ? QStringLiteral("color: #F59E0B; font-size: 11px; font-weight: 600; background: transparent;")
+            : QStringLiteral("color: #8E8E93; font-size: 11px; font-weight: 600; background: transparent;"));
         updateSummaryAndPreview();
     });
-    covForm->addRow(tr("Subtitle"), m_subtitleEdit);
+    titleLay->addWidget(m_titleEdit, 1);
+    titleLay->addWidget(titleCountLbl);
+    covForm->addRow(tr("Title"), titleWrap);
+
+    auto *subWrap = new QWidget(covCard);
+    auto *subLay = new QHBoxLayout(subWrap);
+    subLay->setContentsMargins(0, 0, 0, 0);
+    subLay->setSpacing(8);
+    m_subtitleEdit = new QLineEdit(m_doc.cover.subtitle.left(kMaxSubtitleChars), subWrap);
+    m_subtitleEdit->setMaxLength(kMaxSubtitleChars);
+    m_subtitleEdit->setPlaceholderText(tr("Author, Vol. 1, 2027… (max %1 chars)").arg(kMaxSubtitleChars));
+    auto *subCountLbl = new QLabel(QStringLiteral("%1 / %2").arg(m_subtitleEdit->text().length()).arg(kMaxSubtitleChars), subWrap);
+    subCountLbl->setFixedWidth(48);
+    subCountLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    subCountLbl->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 11px; font-weight: 600; background: transparent;"));
+    connect(m_subtitleEdit, &QLineEdit::textChanged, this, [this, subCountLbl](const QString &t) {
+        m_doc.cover.subtitle = t;
+        subCountLbl->setText(QStringLiteral("%1 / %2").arg(t.length()).arg(kMaxSubtitleChars));
+        subCountLbl->setStyleSheet(t.length() >= kMaxSubtitleChars - 6
+            ? QStringLiteral("color: #F59E0B; font-size: 11px; font-weight: 600; background: transparent;")
+            : QStringLiteral("color: #8E8E93; font-size: 11px; font-weight: 600; background: transparent;"));
+        updateSummaryAndPreview();
+    });
+    subLay->addWidget(m_subtitleEdit, 1);
+    subLay->addWidget(subCountLbl);
+    covForm->addRow(tr("Subtitle"), subWrap);
 
     // Cover Material Colors
     auto *covSwatches = new QWidget(covCard);

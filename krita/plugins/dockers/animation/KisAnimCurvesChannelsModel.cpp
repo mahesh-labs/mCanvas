@@ -82,13 +82,51 @@ KisAnimCurvesChannelsModel::~KisAnimCurvesChannelsModel()
 void KisAnimCurvesChannelsModel::setDummiesFacade(KisDummiesFacadeBase *facade)
 {
     m_d->dummiesFacadeConnections.clear();
+
+    // Clear stale NodeListItems before switching/destroying the dummies facade to prevent dangling KisNodeDummy dereferences!
+    if (!m_d->items.isEmpty()) {
+        beginResetModel();
+        Q_FOREACH (NodeListItem *item, m_d->items) {
+            if (!item) continue;
+            Q_FOREACH (KisAnimationCurve *curve, item->curves) {
+                if (m_d->curvesModel) {
+                    m_d->curvesModel->removeCurve(curve);
+                }
+            }
+            delete item;
+        }
+        m_d->items.clear();
+        endResetModel();
+    }
+
     m_d->dummiesFacade = facade;
-    m_d->dummiesFacadeConnections.addConnection(m_d->dummiesFacade, SIGNAL(sigBeginRemoveDummy(KisNodeDummy*)),
-                                                this, SLOT(slotNotifyDummyRemoved(KisNodeDummy*)));
+    if (m_d->dummiesFacade) {
+        m_d->dummiesFacadeConnections.addConnection(m_d->dummiesFacade, SIGNAL(sigBeginRemoveDummy(KisNodeDummy*)),
+                                                    this, SLOT(slotNotifyDummyRemoved(KisNodeDummy*)));
+    }
 }
 
 void KisAnimCurvesChannelsModel::selectedNodesChanged(const QList<KisNodeSP> &nodes)
 {
+    // If facade is gone or selection cleared, safely clear items without dereferencing potentially destroyed KisNodeDummies
+    if (!m_d->dummiesFacade || nodes.isEmpty()) {
+        if (!m_d->items.isEmpty()) {
+            beginResetModel();
+            Q_FOREACH (NodeListItem *item, m_d->items) {
+                if (!item) continue;
+                Q_FOREACH (KisAnimationCurve *curve, item->curves) {
+                    if (m_d->curvesModel) {
+                        m_d->curvesModel->removeCurve(curve);
+                    }
+                }
+                delete item;
+            }
+            m_d->items.clear();
+            endResetModel();
+        }
+        return;
+    }
+
     // Remove unselected nodes
     for (int i = m_d->items.count()-1; i >= 0; i--) {
         NodeListItem *item = m_d->items.at(i);
@@ -114,6 +152,7 @@ void KisAnimCurvesChannelsModel::selectedNodesChanged(const QList<KisNodeSP> &no
 
     // Add newly selected nodes
     Q_FOREACH(KisNodeSP node, nodes) {
+        if (!node) continue;
         KisNodeDummy *dummy = m_d->dummiesFacade->dummyForNode(node);
         if (!dummy) continue;
 
