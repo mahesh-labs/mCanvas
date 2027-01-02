@@ -9,6 +9,8 @@
 #include "MCanvasIcons.h"
 #include "MCanvasNotifications.h"
 #include "MCanvasPopover.h"
+#include "MCanvasRadialMenu.h"
+#include "MCanvasReferenceWidget.h"
 #include "MCanvasSheets.h"
 #include "MCanvasSketchbookModel.h"
 #include "MCanvasSketchbookWidget.h"
@@ -17,6 +19,7 @@
 #include "MCanvasUpdater.h"
 
 #include "KisDocument.h"
+#include "KisGlobalResourcesInterface.h"
 #include "KisMainWindow.h"
 #include "KisPart.h"
 #include "KisResourceModel.h"
@@ -25,15 +28,23 @@
 #include "KisViewManager.h"
 #include "canvas/kis_canvas2.h"
 #include "canvas/kis_coordinates_converter.h"
+#include "filter/kis_filter.h"
+#include "filter/kis_filter_configuration.h"
+#include "filter/kis_filter_registry.h"
 #include "kactioncollection.h"
+#include "kis_adjustment_layer.h"
 #include "kis_canvas_resource_provider.h"
 #include "kis_command_utils.h"
 #include "kis_config.h"
 #include "kis_fill_painter.h"
 #include "kis_icon_utils.h"
 #include "kis_image.h"
+#include "kis_image_config.h"
 #include "kis_node.h"
+#include "kis_node_manager.h"
+#include "kis_onion_skin_compositor.h"
 #include "kis_paint_device.h"
+#include "kis_painter.h"
 #include "kis_processing_applicator.h"
 #include "kis_selection.h"
 #include "kis_transaction.h"
@@ -42,8 +53,11 @@
 #include <KSharedConfig>
 #include <KoCanvasController.h>
 #include <KoColor.h>
+#include <KoColorModelStandardIds.h>
+#include <KoColorSpaceRegistry.h>
 #include <KoDialog.h>
 #include <KoToolManager.h>
+#include <brushengine/kis_paint_information.h>
 #include <brushengine/kis_paintop_preset.h>
 
 #include <QAbstractScrollArea>
@@ -54,6 +68,7 @@
 #include <QComboBox>
 #include <QCursor>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
 #include <QDockWidget>
@@ -66,8 +81,14 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
+#include <QProcess>
+#include <QSlider>
+#include <QSpinBox>
 #include <QTabBar>
 #include <QTextEdit>
+#include <QUrl>
+#include <QWidgetAction>
+#include <QtMath>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -109,6 +130,7 @@
 #undef FontChange
 #undef Expose
 #undef Unsorted
+#undef Success
 #endif
 
 namespace {
@@ -247,9 +269,58 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
         }
         syncChromeState();
     });
+    connect(m_sketchbookWidget, &MCanvasSketchbookWidget::requestPaintPageInStudio,
+            this, &MCanvasOverlay::openSketchbookPageInStudio);
 
     m_popover = new MCanvasPopover(m_mainWindow);
     connect(m_popover, &MCanvasPopover::closed, this, &MCanvasOverlay::syncBrushAndUndoState);
+
+    // Floating Reference Image Companion
+    m_refWidget = new MCanvasReferenceWidget(m_mainWindow);
+    m_refWidget->hide();
+    connect(m_refWidget, &MCanvasReferenceWidget::colorSampled, this, [this](const QColor &c) {
+        if (!c.isValid() || !m_mainWindow || !m_mainWindow->viewManager()) return;
+        auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+        if (!rp) return;
+        KoColor kc(c, rp->fgColor().colorSpace());
+        rp->setFGColor(kc);
+    });
+
+    // Customizable 8-Sector Radial QuickMenu (Q key)
+    m_radialMenu = new MCanvasRadialMenu(m_mainWindow);
+    m_radialMenu->hide();
+    connect(m_radialMenu, &MCanvasRadialMenu::actionTriggered, this, &MCanvasOverlay::executeRadialAction);
+
+    // Load saved Recent Color History (up to 8 swatches)
+    const QStringList savedHexes = cfg.readEntry(QStringLiteral("RecentColors"), QStringList());
+    for (const QString &hx : savedHexes) {
+        const QColor c(hx);
+        if (c.isValid() && !m_recentColors.contains(c)) {
+            m_recentColors.append(c);
+        }
+    }
+    if (m_recentColors.isEmpty()) {
+        m_recentColors = {
+            QColor("#18181B"), QColor("#FFFFFF"), QColor("#EF4444"), QColor("#F59E0B"),
+            QColor("#22C55E"), QColor("#3B82F6"), QColor("#8B5CF6"), QColor("#EC4899")
+        };
+    }
+
+    // Timers for QuickShape & 1-Finger Hold Eyedropper
+    m_quickShapeTimer = new QTimer(this);
+    m_quickShapeTimer->setSingleShot(true);
+    m_quickShapeTimer->setInterval(420);
+    connect(m_quickShapeTimer, &QTimer::timeout, this, &MCanvasOverlay::performQuickShapeSnap);
+
+    m_touchHoldEyedropTimer = new QTimer(this);
+    m_touchHoldEyedropTimer->setSingleShot(true);
+    m_touchHoldEyedropTimer->setInterval(460);
+    connect(m_touchHoldEyedropTimer, &QTimer::timeout, this, [this]() {
+        if (m_touchGesturesEnabled && m_touchMaxFingers == 1 && !m_touchMovedTooFar && isCanvasVisible()) {
+            sampleCanvasColorAtGlobalPos(m_touchFirstGlobalPos);
+            m_touchMaxFingers = 0; // consume gesture so release won't trigger anything else
+        }
+    });
 
     m_snapPreview = new QFrame(m_mainWindow);
     m_snapPreview->setObjectName(QStringLiteral("mcanvasSnapPreview"));
@@ -327,6 +398,8 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
         if (KisCanvasResourceProvider *rp = vm->canvasResourceProvider()) {
             connect(rp, &KisCanvasResourceProvider::sigFGColorChanged,
                     this, &MCanvasOverlay::onForegroundColorChanged);
+            connect(rp, &KisCanvasResourceProvider::sigBGColorChanged,
+                    this, &MCanvasOverlay::onBackgroundColorChanged);
             connect(rp, &KisCanvasResourceProvider::sigOpacityChanged,
                     this, &MCanvasOverlay::onOpacityChanged);
             connect(rp, &KisCanvasResourceProvider::sigPaintOpPresetChanged,
@@ -479,6 +552,11 @@ void MCanvasOverlay::buildTopPills()
         connect(sheet, &MCanvasActionsSheet::requestSwitchToClassicUI, this, [this]() {
             setMinimalMode(false);
         });
+        connect(sheet, &MCanvasActionsSheet::requestExportSocialTimelapse, this, &MCanvasOverlay::exportSocialTimelapse);
+        connect(sheet, &MCanvasActionsSheet::requestToggleReferenceWindow, this, &MCanvasOverlay::toggleReferenceWindow);
+        connect(sheet, &MCanvasActionsSheet::requestToggleGrayscaleCheck, this, &MCanvasOverlay::toggleGrayscaleValueCheck);
+        connect(sheet, &MCanvasActionsSheet::requestOpenRadialMenu, this, &MCanvasOverlay::openRadialMenuAtCursor);
+        connect(sheet, &MCanvasActionsSheet::requestApplyWorkspacePreset, this, &MCanvasOverlay::applyWorkspacePreset);
         m_popover->hostCustomWidget(sheet, tr("Studio Menu"), QStringLiteral("sheet:actions"));
         m_popover->showAnchored(m_leftPill->geometry(), QSize(360, 560), popoverAlignForBox(HudBoxId::MenuBox));
         syncBrushAndUndoState();
@@ -595,6 +673,14 @@ void MCanvasOverlay::buildTopPills()
     m_docStatusLayout->addWidget(m_autoSaveDot, 0, Qt::AlignCenter);
     m_docStatusLayout->addWidget(m_docPillBtn, 0, Qt::AlignCenter);
 
+    // Contextual "← Return to Sketchbook" pill shown only while painting directly on a Sketchbook page
+    m_returnToBookBtn = new QPushButton(tr("← Return to Sketchbook"), m_leftPill);
+    m_returnToBookBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    m_returnToBookBtn->setCursor(Qt::PointingHandCursor);
+    m_returnToBookBtn->setToolTip(tr("Save painted page & return directly to your 3D Sketchbook"));
+    connect(m_returnToBookBtn, &QPushButton::clicked, this, &MCanvasOverlay::returnToSketchbookFromStudio);
+    m_returnToBookBtn->hide();
+
     m_leftLayout->addWidget(m_galleryBtn, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_actionsBtn, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_toolsBtn, 0, Qt::AlignCenter);
@@ -603,6 +689,7 @@ void MCanvasOverlay::buildTopPills()
     m_leftLayout->addWidget(m_notifBtn, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_docDivider, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_docStatusWrap, 0, Qt::AlignCenter);
+    m_leftLayout->addWidget(m_returnToBookBtn, 0, Qt::AlignCenter);
     m_leftLayout->addWidget(m_leftGrip, 0, Qt::AlignCenter); // Drag handle at END!
 
     // ===== Draggable & Snappable Tools/Dockers Box (Brush, Eraser, Tool Opts, Dockers, Color) =====
@@ -710,9 +797,21 @@ void MCanvasOverlay::buildTopPills()
     m_colorBtn = new QToolButton(m_rightPill);
     m_colorBtn->setObjectName(QStringLiteral("mcanvasColorBtn"));
     m_colorBtn->setFixedSize(32, 32);
-    m_colorBtn->setToolTip(tr("Tap for Colors • Drag onto canvas for ColorDrop fill"));
+    m_colorBtn->setToolTip(tr("Primary Color • Tap for Colors & Recent Strip • Drag onto canvas for ColorDrop"));
     m_colorBtn->setCursor(Qt::PointingHandCursor);
     m_colorBtn->installEventFilter(this);
+
+    // Secondary (Background) Color Swatch — tap or press X to swap Primary ↔ Secondary
+    m_secondaryColorBtn = new QToolButton(m_rightPill);
+    m_secondaryColorBtn->setObjectName(QStringLiteral("mcanvasSecondaryColorBtn"));
+    m_secondaryColorBtn->setFixedSize(26, 26);
+    m_secondaryColorBtn->setToolTip(tr("Secondary Color • Tap or press X to swap with Primary"));
+    m_secondaryColorBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_secondaryColorBtn, &QToolButton::clicked, this, &MCanvasOverlay::swapPrimarySecondaryColors);
+    m_secondaryColorBtn->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_secondaryColorBtn, &QToolButton::customContextMenuRequested, this, [this](const QPoint &) {
+        openColorsPopover();
+    });
 
     // Clip Studio–style Checkered Transparent Color Swatch (shown below Color Picker when Separate Eraser is enabled)
     m_transparentColorBtn = new QToolButton(m_rightPill);
@@ -738,6 +837,7 @@ void MCanvasOverlay::buildTopPills()
     m_rightLayout->addWidget(m_rightPinnedScroll, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_addDockerBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_colorBtn, 0, Qt::AlignCenter);
+    m_rightLayout->addWidget(m_secondaryColorBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_transparentColorBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_rightGrip, 0, Qt::AlignCenter); // Drag handle at END!
 
@@ -849,8 +949,8 @@ void MCanvasOverlay::updatePinnedScrollBounds(bool horizontal)
     const int sp = 4;
     const int naturalLen = count * btnSz + qMax(0, count - 1) * sp;
 
-    // Reserve enough room for the fixed core icons (Brush, Eraser, ToolOpts, Divider, +, Color, [Transparent], Grip) + margins
-    const int fixedCoreLen = 4 * btnSz + 32 + (m_separateEraserEnabled ? (32 + sp) : 0) + 16 + 1 + 8 * sp + 16;
+    // Reserve enough room for the fixed core icons (Brush, Eraser, ToolOpts, Divider, +, Primary, Secondary, [Transparent], Grip) + margins
+    const int fixedCoreLen = 4 * btnSz + 32 + 26 + sp + (m_separateEraserEnabled ? (32 + sp) : 0) + 16 + 1 + 8 * sp + 16;
     int maxEdgeAvail = 480;
     if (m_mainWindow) {
         if (horizontal) {
@@ -1225,6 +1325,42 @@ void MCanvasOverlay::buildTimelineDrawer()
     });
     topLayout->addWidget(m_timelineThumbCombo, 0, Qt::AlignVCenter);
 
+    // Quick Prev / Next Keyframe Jump Buttons + 1-Tap Onion Skin Popover
+    const QString animMiniBtnQss = QStringLiteral(
+        "QToolButton { background-color: rgba(255,255,255,12); color: #F2F2F7; "
+        "border: 1px solid rgba(255,255,255,22); border-radius: 11px; "
+        "padding: 0px 8px; min-height: 26px; max-height: 26px; font-size: 11px; font-weight: 600; }"
+        "QToolButton:hover { background-color: rgba(255,255,255,24); }"
+        "QToolButton:checked { background-color: palette(highlight); color: #FFFFFF; border-color: transparent; }");
+
+    m_prevKeyframeBtn = new QToolButton(topRow);
+    m_prevKeyframeBtn->setText(QStringLiteral("|◀"));
+    m_prevKeyframeBtn->setToolTip(tr("Previous Keyframe"));
+    m_prevKeyframeBtn->setCursor(Qt::PointingHandCursor);
+    m_prevKeyframeBtn->setStyleSheet(animMiniBtnQss);
+    connect(m_prevKeyframeBtn, &QToolButton::clicked, this, [this]() {
+        if (QAction *a = findAction(QStringLiteral("previous_keyframe"))) a->trigger();
+    });
+    topLayout->addWidget(m_prevKeyframeBtn, 0, Qt::AlignVCenter);
+
+    m_nextKeyframeBtn = new QToolButton(topRow);
+    m_nextKeyframeBtn->setText(QStringLiteral("▶|"));
+    m_nextKeyframeBtn->setToolTip(tr("Next Keyframe"));
+    m_nextKeyframeBtn->setCursor(Qt::PointingHandCursor);
+    m_nextKeyframeBtn->setStyleSheet(animMiniBtnQss);
+    connect(m_nextKeyframeBtn, &QToolButton::clicked, this, [this]() {
+        if (QAction *a = findAction(QStringLiteral("next_keyframe"))) a->trigger();
+    });
+    topLayout->addWidget(m_nextKeyframeBtn, 0, Qt::AlignVCenter);
+
+    m_onionSkinBtn = new QToolButton(topRow);
+    m_onionSkinBtn->setText(tr("Onion ▾"));
+    m_onionSkinBtn->setToolTip(tr("Toggle Onion Skin • Tap for Past/Future Frame & Tint Settings"));
+    m_onionSkinBtn->setCursor(Qt::PointingHandCursor);
+    m_onionSkinBtn->setStyleSheet(animMiniBtnQss);
+    connect(m_onionSkinBtn, &QToolButton::clicked, this, &MCanvasOverlay::openOnionSkinMenu);
+    topLayout->addWidget(m_onionSkinBtn, 0, Qt::AlignVCenter);
+
     auto *controlsHost = new QWidget(topRow);
     m_timelineHeaderLayout = new QHBoxLayout(controlsHost);
     m_timelineHeaderLayout->setContentsMargins(0, 0, 0, 0);
@@ -1479,6 +1615,11 @@ void MCanvasOverlay::reloadCustomStyleSettings()
     const MCanvasTheme::StyleConfig style = MCanvasTheme::loadConfig();
     m_themeMode = style.themeMode;
     m_showSnapGuides = style.showSnapGuides;
+    m_quickShapeEnabled = style.quickShapeEnabled;
+    m_touchGesturesEnabled = style.touchGesturesEnabled;
+    if (m_galleryWidget) {
+        m_galleryWidget->refreshLibrary();
+    }
 
     const bool prevSepEraser = m_separateEraserEnabled;
     m_separateEraserEnabled = style.separateEraserMode;
@@ -1926,23 +2067,35 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
         m_autoSaveDot->setToolTip(tr("Auto-saving…"));
     }
 
+    // Never bake our temporary Grayscale Value Check adjustment layer into saved artwork!
+    const bool hadValueCheck = m_valueCheckActive;
+    if (hadValueCheck) {
+        removeValueCheckLayerIfPresent(false);
+    }
+
     bool ok = false;
     if (!doc->path().isEmpty()) {
         ok = doc->save(false, nullptr);
     } else {
+        const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
+        QDir mcanvasDir;
+        if (!customSync.isEmpty()) {
+            mcanvasDir = QDir(QDir(customSync).filePath(QStringLiteral("Artworks")));
+        } else {
 #ifdef Q_OS_ANDROID
-        QString baseDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        if (baseDir.isEmpty()) {
-            baseDir = QDir::homePath();
-        }
-        QDir mcanvasDir(baseDir + QStringLiteral("/artworks"));
+            QString baseDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+            if (baseDir.isEmpty()) {
+                baseDir = QDir::homePath();
+            }
+            mcanvasDir = QDir(baseDir + QStringLiteral("/artworks"));
 #else
-        QString baseDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
-        if (baseDir.isEmpty()) {
-            baseDir = QDir::homePath();
-        }
-        QDir mcanvasDir(baseDir + QStringLiteral("/mCanvas"));
+            QString baseDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+            if (baseDir.isEmpty()) {
+                baseDir = QDir::homePath();
+            }
+            mcanvasDir = QDir(baseDir + QStringLiteral("/mCanvas"));
 #endif
+        }
         if (!mcanvasDir.exists()) {
             mcanvasDir.mkpath(QStringLiteral("."));
         }
@@ -1954,6 +2107,9 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
 
     if (ok) {
         m_lastAutoSaveText = tr("Auto-saved at %1").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+    }
+    if (hadValueCheck) {
+        toggleGrayscaleValueCheck();
     }
     updateDocumentPill();
 }
@@ -2196,6 +2352,12 @@ void MCanvasOverlay::syncChromeState()
         }
     } else {
         m_bottomPill->hide();
+        if (m_refWidget && m_refWidget->isVisible()) {
+            m_refWidget->hide();
+        }
+        if (m_radialMenu && m_radialMenu->isVisible()) {
+            m_radialMenu->hide();
+        }
         if (!m_minimalMode || !isCanvasVisible()) {
             closePopover();
             closeTimelineDrawer();
@@ -2349,7 +2511,7 @@ void MCanvasOverlay::onActiveToolChanged()
     updateGeometry();
 }
 
-void MCanvasOverlay::onForegroundColorChanged(const KoColor &)
+void MCanvasOverlay::onForegroundColorChanged(const KoColor &color)
 {
     // Clip Studio behavior: picking any new foreground color automatically exits Transparent Color mode!
     if (m_separateEraserEnabled && !m_switchingBrushEraser && !m_usingSeparateEraser && m_brushTransparentColor) {
@@ -2359,7 +2521,729 @@ void MCanvasOverlay::onForegroundColorChanged(const KoColor &)
         }
         syncBrushAndUndoState();
     }
+    recordRecentColor(color.toQColor());
     updateColorSwatch();
+}
+
+void MCanvasOverlay::onBackgroundColorChanged(const KoColor &)
+{
+    updateColorSwatch();
+}
+
+void MCanvasOverlay::swapPrimarySecondaryColors()
+{
+    if (!m_mainWindow || !m_mainWindow->viewManager() || !m_mainWindow->viewManager()->canvasResourceProvider()) {
+        return;
+    }
+    auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+    const KoColor fg = rp->fgColor();
+    const KoColor bg = rp->bgColor();
+    rp->setFGColor(bg);
+    rp->setBGColor(fg);
+    // Swapping to Secondary color also restores Paint Brush color mode if Transparent Color was active
+    if (m_separateEraserEnabled && !m_usingSeparateEraser && m_brushTransparentColor) {
+        activatePaintBrushTool(false, false);
+    }
+    updateColorSwatch();
+}
+
+void MCanvasOverlay::recordRecentColor(const QColor &color)
+{
+    if (!color.isValid()) return;
+    const QColor opaque(color.red(), color.green(), color.blue());
+    m_recentColors.removeAll(opaque);
+    m_recentColors.prepend(opaque);
+    while (m_recentColors.size() > 8) {
+        m_recentColors.removeLast();
+    }
+    QStringList hexes;
+    for (const QColor &c : m_recentColors) {
+        hexes.append(c.name());
+    }
+    KSharedConfig::openConfig()->group(QStringLiteral("mCanvas")).writeEntry(
+        QStringLiteral("RecentColors"), hexes);
+}
+
+QWidget *MCanvasOverlay::buildRecentColorsStrip()
+{
+    auto *wrap = new QWidget();
+    auto *lay = new QHBoxLayout(wrap);
+    lay->setContentsMargins(2, 2, 2, 4);
+    lay->setSpacing(6);
+
+    auto *lbl = new QLabel(tr("Recent"), wrap);
+    lbl->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 11px; font-weight: 600; background: transparent; border: none;"));
+    lay->addWidget(lbl);
+
+    const QString accentHex = MCanvasTheme::loadConfig().accentColor.name();
+    for (const QColor &c : m_recentColors) {
+        auto *sw = new QToolButton(wrap);
+        sw->setFixedSize(22, 22);
+        sw->setCursor(Qt::PointingHandCursor);
+        sw->setToolTip(c.name().toUpper());
+        sw->setStyleSheet(QStringLiteral(
+            "QToolButton { background-color: %1; border: 1.5px solid rgba(255,255,255,140); border-radius: 11px; }"
+            "QToolButton:hover { border: 2px solid %2; }").arg(c.name(), accentHex));
+        connect(sw, &QToolButton::clicked, this, [this, c]() {
+            if (!m_mainWindow || !m_mainWindow->viewManager()) return;
+            auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+            if (!rp) return;
+            rp->setFGColor(KoColor(c, rp->fgColor().colorSpace()));
+        });
+        lay->addWidget(sw);
+    }
+    lay->addStretch(1);
+
+    auto *swapBtn = new QToolButton(wrap);
+    swapBtn->setText(QStringLiteral("⇄"));
+    swapBtn->setToolTip(tr("Swap Primary & Secondary Colors (X)"));
+    swapBtn->setCursor(Qt::PointingHandCursor);
+    swapBtn->setFixedSize(24, 24);
+    swapBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: rgba(255,255,255,14); color: #F2F2F7; border: none; border-radius: 12px; font-size: 12px; font-weight: 700; }"
+        "QToolButton:hover { background: %1; color: #FFFFFF; }").arg(accentHex));
+    connect(swapBtn, &QToolButton::clicked, this, &MCanvasOverlay::swapPrimarySecondaryColors);
+    lay->addWidget(swapBtn);
+
+    return wrap;
+}
+
+void MCanvasOverlay::openColorsPopover()
+{
+    QDockWidget *dock = findDocker({QStringLiteral("WideGamutColorSelector"),
+                                    QStringLiteral("ColorSelectorNg"),
+                                    QStringLiteral("SmallColorSelector")});
+    if (!dock) return;
+    const QString key = QStringLiteral("docker:") + dock->objectName();
+    if (m_popover->isVisible() && m_popover->activeKey() == key) {
+        closePopover();
+        return;
+    }
+    m_popover->hostDocker(dock, tr("Colors"));
+    m_popover->setTopAccessoryWidget(buildRecentColorsStrip());
+    m_popover->showAnchored(m_rightPill->geometry(), QSize(348, 466), popoverAlignForBox(HudBoxId::ToolsBox));
+    syncBrushAndUndoState();
+}
+
+void MCanvasOverlay::toggleReferenceWindow()
+{
+    if (!m_refWidget || !m_mainWindow) return;
+    if (m_refWidget->isVisible()) {
+        m_refWidget->hide();
+        return;
+    }
+    if (m_refWidget->pos().isNull()) {
+        const int x = qMax(16, m_mainWindow->width() - m_refWidget->width() - 80);
+        const int y = 78;
+        m_refWidget->move(x, y);
+    }
+    m_refWidget->show();
+    m_refWidget->raise();
+}
+
+void MCanvasOverlay::removeValueCheckLayerIfPresent(bool rememberWasActive)
+{
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->image()) {
+        if (!rememberWasActive) m_valueCheckActive = false;
+        return;
+    }
+    KisImageSP image = m_mainWindow->activeView()->image();
+    KisNodeSP root = image->root();
+    if (!root) return;
+    const QString tag = QStringLiteral("__mCanvas_ValueCheck");
+    for (int i = int(root->childCount()) - 1; i >= 0; --i) {
+        KisNodeSP ch = root->at(i);
+        if (ch && ch->name() == tag) {
+            image->removeNode(ch);
+        }
+    }
+    if (!rememberWasActive) {
+        m_valueCheckActive = false;
+    }
+}
+
+void MCanvasOverlay::toggleGrayscaleValueCheck()
+{
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->image()) {
+        return;
+    }
+    KisImageSP image = m_mainWindow->activeView()->image();
+    KisNodeSP root = image->root();
+    if (!root) return;
+    const QString tag = QStringLiteral("__mCanvas_ValueCheck");
+
+    bool foundExisting = false;
+    for (int i = int(root->childCount()) - 1; i >= 0; --i) {
+        KisNodeSP ch = root->at(i);
+        if (ch && ch->name() == tag) {
+            image->removeNode(ch);
+            foundExisting = true;
+        }
+    }
+    if (foundExisting) {
+        m_valueCheckActive = false;
+        MCanvasNotificationManager::instance()->notify(
+            tr("Value Check OFF"), tr("Full color restored."), MCanvasNoticeKind::Info);
+        return;
+    }
+
+    KisFilterSP desat = KisFilterRegistry::instance()->get(QStringLiteral("desaturate"));
+    if (!desat) return;
+    KisFilterConfigurationSP kfc = desat->defaultConfiguration(KisGlobalResourcesInterface::instance());
+    if (kfc) {
+        kfc->setProperty(QStringLiteral("type"), 0); // Lightness / Luminance value check
+    }
+    KisNodeSP prevActive = m_mainWindow->viewManager() && m_mainWindow->viewManager()->canvasResourceProvider()
+                               ? m_mainWindow->viewManager()->canvasResourceProvider()->currentNode()
+                               : KisNodeSP();
+    KisAdjustmentLayerSP layer = new KisAdjustmentLayer(image, tag, kfc, KisSelectionSP());
+    layer->setUserLocked(true);
+    image->addNode(layer, root, root->lastChild());
+    if (prevActive && m_mainWindow->viewManager() && m_mainWindow->viewManager()->nodeManager()) {
+        m_mainWindow->viewManager()->nodeManager()->slotNonUiActivatedNode(prevActive);
+    }
+    m_valueCheckActive = true;
+    MCanvasNotificationManager::instance()->notify(
+        tr("Value Check ON"), tr("Non-destructive grayscale preview (auto-stripped on save)."), MCanvasNoticeKind::Info);
+}
+
+void MCanvasOverlay::openRadialMenuAtCursor()
+{
+    if (!m_radialMenu || !m_mainWindow || !isCanvasVisible()) return;
+    closePopover();
+    const QPoint local = m_mainWindow->mapFromGlobal(QCursor::pos());
+    m_radialMenu->popupAt(local);
+}
+
+void MCanvasOverlay::executeRadialAction(const QString &actionId)
+{
+    if (actionId == QLatin1String("swap_colors")) {
+        swapPrimarySecondaryColors();
+    } else if (actionId == QLatin1String("mirror_canvas")) {
+        if (QAction *a = findAction(QStringLiteral("mirror_canvas"))) a->trigger();
+    } else if (actionId == QLatin1String("grayscale_check")) {
+        toggleGrayscaleValueCheck();
+    } else if (actionId == QLatin1String("clear_layer")) {
+        if (QAction *a = findAction(QStringLiteral("clear"))) a->trigger();
+    } else if (actionId == QLatin1String("merge_down")) {
+        if (QAction *a = findAction(QStringLiteral("merge_layer"))) a->trigger();
+    } else if (actionId == QLatin1String("new_layer")) {
+        if (QAction *a = findAction(QStringLiteral("add_new_paint_layer"))) a->trigger();
+    } else if (actionId == QLatin1String("alpha_lock")) {
+        if (QAction *a = findAction(QStringLiteral("toggle_layer_alpha_lock"))) a->trigger();
+    } else if (actionId == QLatin1String("reference_window")) {
+        toggleReferenceWindow();
+    } else if (actionId == QLatin1String("pure_canvas")) {
+        setPureCanvasMode(!m_pureCanvasMode);
+    } else if (actionId == QLatin1String("toggle_eraser")) {
+        if (m_separateEraserEnabled) {
+            if (m_usingSeparateEraser) activatePaintBrushTool(false, false);
+            else activateSeparateEraserTool(false);
+        } else if (m_mainWindow && m_mainWindow->viewManager()) {
+            auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+            if (rp) rp->setEraserMode(!rp->eraserMode());
+        }
+        syncBrushAndUndoState();
+    } else if (actionId == QLatin1String("transparent_color")) {
+        toggleTransparentColorMode();
+    } else if (actionId == QLatin1String("undo")) {
+        if (QAction *a = findAction(QStringLiteral("edit_undo"))) a->trigger();
+    } else if (actionId == QLatin1String("redo")) {
+        if (QAction *a = findAction(QStringLiteral("edit_redo"))) a->trigger();
+    } else if (actionId == QLatin1String("save")) {
+        performAutoSave(true);
+    } else if (actionId == QLatin1String("onion_skin")) {
+        if (QAction *a = findAction(QStringLiteral("toggle_onion_skin"))) a->trigger();
+    }
+}
+
+void MCanvasOverlay::applyWorkspacePreset(const QString &presetId)
+{
+    closePopover();
+    if (presetId == QLatin1String("illustration")) {
+        setPureCanvasMode(false);
+        closeTimelineDrawer();
+        setBoxDockState(HudBoxId::MenuBox, {HudDockEdge::Top, 0.0}, true);
+        setBoxDockState(HudBoxId::ToolsBox, {HudDockEdge::Right, 0.5}, true);
+        setBoxDockState(HudBoxId::SlidersBox, {HudDockEdge::Left, 0.5}, true);
+        updateGeometry();
+        MCanvasNotificationManager::instance()->notify(
+            tr("Illustration Layout"), tr("Tools right, Sliders left, Menu top."), MCanvasNoticeKind::Success);
+    } else if (presetId == QLatin1String("animation")) {
+        setPureCanvasMode(false);
+        setBoxDockState(HudBoxId::MenuBox, {HudDockEdge::Top, 0.0}, true);
+        setBoxDockState(HudBoxId::ToolsBox, {HudDockEdge::Top, 1.0}, true);
+        setBoxDockState(HudBoxId::SlidersBox, {HudDockEdge::Left, 0.5}, true);
+        if (QDockWidget *tl = findDocker({QStringLiteral("TimelineDocker")})) {
+            openTimelineInBottomDrawer(tl, false);
+        }
+        updateGeometry();
+        MCanvasNotificationManager::instance()->notify(
+            tr("2D Animation Layout"), tr("Bottom timeline ready with keyframe controls."), MCanvasNoticeKind::Success);
+    } else if (presetId == QLatin1String("lefthanded")) {
+        setPureCanvasMode(false);
+        setBoxDockState(HudBoxId::MenuBox, {HudDockEdge::Top, 0.0}, true);
+        setBoxDockState(HudBoxId::ToolsBox, {HudDockEdge::Left, 0.5}, true);
+        setBoxDockState(HudBoxId::SlidersBox, {HudDockEdge::Right, 0.5}, true);
+        updateGeometry();
+        MCanvasNotificationManager::instance()->notify(
+            tr("Left-Handed Layout"), tr("Sliders right, Brush & Colors left."), MCanvasNoticeKind::Success);
+    } else if (presetId == QLatin1String("minimal")) {
+        setPureCanvasMode(true);
+        MCanvasNotificationManager::instance()->notify(
+            tr("Minimal Focus"), tr("Pure canvas active — tap top-left or 4-finger tap to restore."), MCanvasNoticeKind::Info);
+    }
+}
+
+void MCanvasOverlay::openOnionSkinMenu()
+{
+    if (!m_onionSkinBtn) return;
+    QMenu menu(m_mainWindow);
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu { background-color: #18181F; color: #F2F2F7; border: 1px solid rgba(255,255,255,35); border-radius: 12px; padding: 6px; }"));
+
+    QAction *toggleAct = menu.addAction(tr("Toggle Onion Skin on Active Layer"));
+    connect(toggleAct, &QAction::triggered, this, [this]() {
+        if (QAction *a = findAction(QStringLiteral("toggle_onion_skin"))) a->trigger();
+    });
+    menu.addSeparator();
+
+    KisImageConfig imgCfg(true);
+    const int curCount = qBound(1, imgCfg.numberOfOnionSkins(), 6);
+    const int curTint = qBound(0, imgCfg.onionSkinTintFactor(), 100);
+
+    auto *panel = new QWidget(&menu);
+    auto *pLay = new QVBoxLayout(panel);
+    pLay->setContentsMargins(10, 6, 10, 8);
+    pLay->setSpacing(6);
+
+    auto *cntRow = new QHBoxLayout();
+    auto *cntLbl = new QLabel(tr("Past / Future Frames: %1").arg(curCount), panel);
+    cntLbl->setStyleSheet(QStringLiteral("color: #F2F2F7; font-size: 11px; font-weight: 600; background: transparent;"));
+    cntRow->addWidget(cntLbl);
+    pLay->addLayout(cntRow);
+
+    auto *cntSlider = new QSlider(Qt::Horizontal, panel);
+    cntSlider->setRange(1, 6);
+    cntSlider->setValue(curCount);
+    cntSlider->setFixedWidth(200);
+    connect(cntSlider, &QSlider::valueChanged, this, [cntLbl](int val) {
+        cntLbl->setText(QObject::tr("Past / Future Frames: %1").arg(val));
+        KisImageConfig cfg(false);
+        cfg.setNumberOfOnionSkins(val);
+        KisOnionSkinCompositor::instance()->configChanged();
+    });
+    pLay->addWidget(cntSlider);
+
+    auto *tintLbl = new QLabel(tr("Tint Strength: %1%").arg(curTint), panel);
+    tintLbl->setStyleSheet(QStringLiteral("color: #F2F2F7; font-size: 11px; font-weight: 600; background: transparent;"));
+    pLay->addWidget(tintLbl);
+
+    auto *tintSlider = new QSlider(Qt::Horizontal, panel);
+    tintSlider->setRange(0, 100);
+    tintSlider->setValue(curTint);
+    tintSlider->setFixedWidth(200);
+    connect(tintSlider, &QSlider::valueChanged, this, [tintLbl](int val) {
+        tintLbl->setText(QObject::tr("Tint Strength: %1%").arg(val));
+        KisImageConfig cfg(false);
+        cfg.setOnionSkinTintFactor(val);
+        KisOnionSkinCompositor::instance()->configChanged();
+    });
+    pLay->addWidget(tintSlider);
+
+    auto *wa = new QWidgetAction(&menu);
+    wa->setDefaultWidget(panel);
+    menu.addAction(wa);
+
+    menu.exec(m_onionSkinBtn->mapToGlobal(QPoint(0, -menu.sizeHint().height() - 4)));
+}
+
+void MCanvasOverlay::exportSocialTimelapse()
+{
+    closePopover();
+    const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (ffmpeg.isEmpty()) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("FFmpeg Not Found"),
+            tr("Install ffmpeg on your system PATH to export 16:9 / 9:16 social timelapses."),
+            MCanvasNoticeKind::Warning);
+        return;
+    }
+
+    // Auto-discover latest Krita Recorder snapshot directory if available
+    KConfigGroup recCfg = KSharedConfig::openConfig()->group(QString());
+    QString snapBase = recCfg.readEntry(QStringLiteral("recorder/snapshotdirectory"), QString());
+    if (snapBase.isEmpty()) {
+        snapBase = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    }
+    QString detectedDir;
+    QDir baseDir(snapBase);
+    if (baseDir.exists()) {
+        const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
+        for (const QFileInfo &sd : subdirs) {
+            QDir d(sd.absoluteFilePath());
+            if (!d.entryList({QStringLiteral("*.jpg"), QStringLiteral("*.png")}, QDir::Files).isEmpty()) {
+                detectedDir = sd.absoluteFilePath();
+                break;
+            }
+        }
+    }
+
+    QDialog dlg(m_mainWindow);
+    dlg.setWindowTitle(tr("Social Timelapse Export (16:9 / 9:16)"));
+    dlg.setMinimumWidth(460);
+    auto *vLay = new QVBoxLayout(&dlg);
+    vLay->setContentsMargins(20, 16, 20, 18);
+    vLay->setSpacing(12);
+
+    auto *hint = new QLabel(tr("Export recorded painting frames as a ready-to-post MP4 for YouTube (16:9), Reels/TikTok/Shorts (9:16), or Square (1:1)."), &dlg);
+    hint->setWordWrap(true);
+    hint->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 12px; background: transparent;"));
+    vLay->addWidget(hint);
+
+    auto *dirRow = new QHBoxLayout();
+    auto *dirEdit = new QLineEdit(detectedDir, &dlg);
+    dirEdit->setPlaceholderText(tr("Select Recorder snapshot folder containing .jpg/.png frames…"));
+    auto *browseBtn = new QPushButton(tr("Browse…"), &dlg);
+    browseBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(browseBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString picked = QFileDialog::getExistingDirectory(&dlg, tr("Select Recorder Frames Folder"),
+                                                                 dirEdit->text().isEmpty() ? snapBase : dirEdit->text());
+        if (!picked.isEmpty()) dirEdit->setText(picked);
+    });
+    dirRow->addWidget(dirEdit, 1);
+    dirRow->addWidget(browseBtn);
+    vLay->addLayout(dirRow);
+
+    auto *aspectCombo = new QComboBox(&dlg);
+    aspectCombo->addItem(tr("9:16 Vertical — Reels / TikTok / Shorts (1080×1920)"), QSize(1080, 1920));
+    aspectCombo->addItem(tr("16:9 Landscape — YouTube / X (1920×1080)"), QSize(1920, 1080));
+    aspectCombo->addItem(tr("1:1 Square — Instagram Feed (1080×1080)"), QSize(1080, 1080));
+    vLay->addWidget(aspectCombo);
+
+    auto *fpsRow = new QHBoxLayout();
+    auto *fpsLbl = new QLabel(tr("Frame Rate:"), &dlg);
+    auto *fpsCombo = new QComboBox(&dlg);
+    fpsCombo->addItem(tr("24 fps (Cinema)"), 24);
+    fpsCombo->addItem(tr("30 fps (Standard)"), 30);
+    fpsCombo->addItem(tr("60 fps (Ultra Smooth)"), 60);
+    fpsCombo->setCurrentIndex(1);
+    fpsRow->addWidget(fpsLbl);
+    fpsRow->addWidget(fpsCombo, 1);
+    vLay->addLayout(fpsRow);
+
+    auto *btnRow = new QHBoxLayout();
+    btnRow->addStretch(1);
+    auto *cancelBtn = new QPushButton(tr("Cancel"), &dlg);
+    cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    auto *exportBtn = new QPushButton(tr("Export MP4…"), &dlg);
+    exportBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    connect(exportBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    btnRow->addWidget(cancelBtn);
+    btnRow->addWidget(exportBtn);
+    vLay->addLayout(btnRow);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const QString srcDir = dirEdit->text().trimmed();
+    QDir fd(srcDir);
+    const QStringList frames = fd.entryList({QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"), QStringLiteral("*.png")},
+                                            QDir::Files, QDir::Name);
+    if (frames.isEmpty()) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("No Frames Found"),
+            tr("Enable the Recorder docker while painting, or choose a folder with image frames."),
+            MCanvasNoticeKind::Warning);
+        return;
+    }
+
+    const QSize outSz = aspectCombo->currentData().toSize();
+    const int fps = fpsCombo->currentData().toInt();
+    const QString defaultVid = QDir(QStandardPaths::writableLocation(QStandardPaths::MoviesLocation))
+                                   .filePath(QStringLiteral("mCanvas_Timelapse_%1x%2.mp4").arg(outSz.width()).arg(outSz.height()));
+    const QString outFile = QFileDialog::getSaveFileName(m_mainWindow, tr("Save Timelapse MP4"), defaultVid, tr("MP4 Video (*.mp4)"));
+    if (outFile.isEmpty()) return;
+
+    // Write ffmpeg concat file list so arbitrary Recorder filenames work reliably
+    const QString listPath = QDir::temp().filePath(QStringLiteral("mcanvas_timelapse_list.txt"));
+    {
+        QFile lf(listPath);
+        if (lf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            const double dur = 1.0 / double(qMax(1, fps));
+            for (const QString &fn : frames) {
+                QString p = fd.absoluteFilePath(fn);
+                p.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+                lf.write(QStringLiteral("file '%1'\nduration %2\n").arg(p).arg(dur, 0, 'f', 6).toUtf8());
+            }
+            lf.close();
+        }
+    }
+
+    const QString vf = QStringLiteral("scale=%1:%2:force_original_aspect_ratio=decrease,pad=%1:%2:(ow-iw)/2:(oh-ih)/2:color=#16161C,format=yuv420p")
+                           .arg(outSz.width()).arg(outSz.height());
+
+    MCanvasNotificationManager::instance()->notify(
+        tr("Rendering Timelapse…"), tr("Encoding %1 frames to %2").arg(frames.size()).arg(QFileInfo(outFile).fileName()),
+        MCanvasNoticeKind::Info);
+
+    auto *proc = new QProcess(this);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [proc, outFile](int code, QProcess::ExitStatus) {
+        proc->deleteLater();
+        if (code == 0 && QFileInfo::exists(outFile)) {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Timelapse Ready!"), tr("Saved %1").arg(QFileInfo(outFile).fileName()), MCanvasNoticeKind::Success);
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(outFile).absolutePath()));
+        } else {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Timelapse Export Failed"), tr("FFmpeg exited with code %1.").arg(code), MCanvasNoticeKind::Warning);
+        }
+    });
+    proc->start(ffmpeg, {
+        QStringLiteral("-y"),
+        QStringLiteral("-f"), QStringLiteral("concat"),
+        QStringLiteral("-safe"), QStringLiteral("0"),
+        QStringLiteral("-i"), listPath,
+        QStringLiteral("-r"), QString::number(fps),
+        QStringLiteral("-vf"), vf,
+        QStringLiteral("-c:v"), QStringLiteral("libx264"),
+        QStringLiteral("-crf"), QStringLiteral("18"),
+        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+        outFile
+    });
+}
+
+void MCanvasOverlay::openSketchbookPageInStudio(const QString &kraAbsPath,
+                                                int pageIndex,
+                                                const QSize &pagePx,
+                                                qreal dpi,
+                                                const QColor &paperColor)
+{
+    if (!m_mainWindow) return;
+    m_paintingBookPageIndex = pageIndex;
+    m_paintingBookKraAbsPath = kraAbsPath;
+    m_paintingBookKraRelPath = QStringLiteral("assets/") + QFileInfo(kraAbsPath).fileName();
+
+    if (m_sketchbookWidget) {
+        m_sketchbookWidget->hide();
+    }
+
+    if (QFileInfo::exists(kraAbsPath)) {
+        m_mainWindow->openDocument(kraAbsPath, KisMainWindow::None);
+    } else {
+        KisDocument *doc = KisPart::instance()->createDocument();
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->colorSpace(
+            RGBAColorModelID.id(), Integer8BitsColorDepthID.id(), QString());
+        KoColor bg(paperColor.isValid() ? paperColor : QColor(QStringLiteral("#F4EFE6")), cs);
+        const double resPxPerPt = qBound(36.0, dpi, 1200.0) / 72.0;
+        doc->newImage(tr("Sketchbook Page %1").arg(pageIndex + 1),
+                      qBound(256, pagePx.width(), 8000),
+                      qBound(256, pagePx.height(), 8000),
+                      cs, bg, KisConfig::RASTER_LAYER, 2,
+                      tr("Painted directly inside mCanvas Sketchbook"),
+                      resPxPerPt);
+        doc->saveAs(kraAbsPath, "application/x-krita", false);
+        KisPart::instance()->addDocument(doc);
+        m_mainWindow->addViewAndNotifyLoadingCompleted(doc);
+    }
+
+    if (m_returnToBookBtn) {
+        m_returnToBookBtn->show();
+        if (m_leftPill) m_leftPill->adjustSize();
+    }
+    syncChromeState();
+    updateGeometry();
+    MCanvasNotificationManager::instance()->notify(
+        tr("Painting Sketchbook Page %1").arg(pageIndex + 1),
+        tr("Paint freely, then tap \"← Return to Sketchbook\" to update your 3D book."),
+        MCanvasNoticeKind::Info);
+}
+
+void MCanvasOverlay::returnToSketchbookFromStudio()
+{
+    if (m_paintingBookPageIndex < 0 || !m_mainWindow) return;
+
+    removeValueCheckLayerIfPresent(false);
+    QImage flattened;
+    KisView *activeV = m_mainWindow->activeView();
+    if (activeV && activeV->document()) {
+        KisDocument *doc = activeV->document();
+        if (!m_paintingBookKraAbsPath.isEmpty()) {
+            doc->saveAs(m_paintingBookKraAbsPath, "application/x-krita", false);
+        } else {
+            doc->save(false, nullptr);
+        }
+        if (KisImageSP img = doc->image()) {
+            img->waitForDone();
+            flattened = img->convertToQImage(img->bounds(), nullptr);
+        }
+    }
+
+    const int pgIdx = m_paintingBookPageIndex;
+    const QString relPath = m_paintingBookKraRelPath;
+    m_paintingBookPageIndex = -1;
+    m_paintingBookKraAbsPath.clear();
+    m_paintingBookKraRelPath.clear();
+
+    if (m_returnToBookBtn) {
+        m_returnToBookBtn->hide();
+        if (m_leftPill) m_leftPill->adjustSize();
+    }
+
+    closePopover();
+    closeTimelineDrawer();
+
+    if (m_sketchbookWidget && m_sketchbookWidget->hasOpenSketchbook()) {
+        if (!flattened.isNull()) {
+            m_sketchbookWidget->applyPaintedPageImage(pgIdx, relPath, flattened);
+        }
+        m_sketchbookWidget->setGeometry(m_mainWindow->rect());
+        m_sketchbookWidget->show();
+        m_sketchbookWidget->raise();
+    }
+    syncChromeState();
+}
+
+void MCanvasOverlay::sampleCanvasColorAtGlobalPos(const QPoint &globalPos)
+{
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->viewManager()) return;
+    KisView *view = m_mainWindow->activeView();
+    KisCanvas2 *canvas = view->canvasBase();
+    KisImageSP image = view->image();
+    if (!canvas || !canvas->canvasWidget() || !image) return;
+    const QPointF wPt = canvas->canvasWidget()->mapFromGlobal(globalPos);
+    const QPoint imgPt = canvas->coordinatesConverter()->widgetToImage(wPt).toPoint();
+    if (!image->bounds().contains(imgPt)) return;
+    KoColor sampled;
+    if (image->projection()->pixel(imgPt.x(), imgPt.y(), &sampled)) {
+        m_mainWindow->viewManager()->canvasResourceProvider()->setFGColor(sampled);
+        MCanvasNotificationManager::instance()->notify(
+            tr("Color Sampled"), sampled.toQColor().name().toUpper(), MCanvasNoticeKind::Info);
+    }
+}
+
+void MCanvasOverlay::performQuickShapeSnap()
+{
+    if (!m_quickShapeEnabled || !m_qsTracking || m_qsSnapped || m_qsPoints.size() < 6) {
+        return;
+    }
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->viewManager()) {
+        return;
+    }
+    if (KoToolManager::instance()->activeToolId() != QStringLiteral("KritaShape/KisToolBrush")) {
+        return;
+    }
+    KisView *view = m_mainWindow->activeView();
+    KisCanvas2 *canvas = view->canvasBase();
+    KisImageSP image = view->image();
+    auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+    KisNodeSP node = rp ? rp->currentNode() : KisNodeSP();
+    if (!canvas || !image || !node || !node->paintDevice() || !node->isEditable()) {
+        return;
+    }
+
+    // Measure total stroke length, bounding box, start-to-end chord, and max perpendicular deviation
+    const QPointF p0 = m_qsPoints.first();
+    const QPointF p1 = m_qsPoints.last();
+    qreal totalLen = 0.0;
+    qreal minX = p0.x(), maxX = p0.x(), minY = p0.y(), maxY = p0.y();
+    for (int i = 1; i < m_qsPoints.size(); ++i) {
+        totalLen += QLineF(m_qsPoints[i - 1], m_qsPoints[i]).length();
+        minX = qMin(minX, m_qsPoints[i].x());
+        maxX = qMax(maxX, m_qsPoints[i].x());
+        minY = qMin(minY, m_qsPoints[i].y());
+        maxY = qMax(maxY, m_qsPoints[i].y());
+    }
+    if (totalLen < 42.0) {
+        return;
+    }
+
+    const qreal chord = QLineF(p0, p1).length();
+    const qreal bboxW = maxX - minX;
+    const qreal bboxH = maxY - minY;
+    const qreal bboxDiag = qSqrt(bboxW * bboxW + bboxH * bboxH);
+
+    // Perpendicular deviation from chord p0 -> p1
+    qreal maxPerp = 0.0;
+    if (chord > 1.0) {
+        const qreal dx = (p1.x() - p0.x()) / chord;
+        const qreal dy = (p1.y() - p0.y()) / chord;
+        for (const QPointF &pt : m_qsPoints) {
+            const qreal perp = qAbs((pt.x() - p0.x()) * (-dy) + (pt.y() - p0.y()) * dx);
+            maxPerp = qMax(maxPerp, perp);
+        }
+    }
+
+    enum ShapeKind { ShapeNone, ShapeLine, ShapeEllipse, ShapeCircle };
+    ShapeKind kind = ShapeNone;
+    if (chord > 38.0 && maxPerp < qMax(14.0, chord * 0.14) && totalLen < chord * 1.38) {
+        kind = ShapeLine;
+    } else if (bboxW > 26.0 && bboxH > 26.0 && chord < qMax(38.0, bboxDiag * 0.36)) {
+        const qreal aspectDiff = qAbs(bboxW - bboxH) / qMax(bboxW, bboxH);
+        kind = (aspectDiff < 0.16) ? ShapeCircle : ShapeEllipse;
+    }
+    if (kind == ShapeNone) {
+        return;
+    }
+
+    m_qsSnapped = true;
+
+    // Undo the rough freehand stroke first, then paint the crisp geometric shape using the active brush preset!
+    if (QAction *undoAct = findAction(QStringLiteral("edit_undo"))) {
+        if (undoAct->isEnabled()) {
+            undoAct->trigger();
+        }
+    }
+
+    const KisCoordinatesConverter *conv = canvas->coordinatesConverter();
+    const QPointF imgStart = conv->widgetToImage(p0);
+    const QPointF imgEnd = conv->widgetToImage(p1);
+    const QPointF imgTL = conv->widgetToImage(QPointF(minX, minY));
+    const QPointF imgBR = conv->widgetToImage(QPointF(maxX, maxY));
+    QRectF imgEllRect = QRectF(imgTL, imgBR).normalized();
+    if (kind == ShapeCircle) {
+        const qreal side = (imgEllRect.width() + imgEllRect.height()) * 0.5;
+        const QPointF c = imgEllRect.center();
+        imgEllRect = QRectF(c.x() - side * 0.5, c.y() - side * 0.5, side, side);
+    }
+
+    const KoColor fgCol = rp->fgColor();
+    const qreal op = rp->opacity();
+    KisPaintOpPresetSP preset = rp->currentPreset();
+    KisPaintDeviceSP targetDev = node->paintDevice();
+    KisSelectionSP sel = view->selection();
+    const bool eraserOn = rp->eraserMode();
+
+    KisProcessingApplicator applicator(image, node, KisProcessingApplicator::NONE,
+                                       KisImageSignalVector(), kundo2_i18n("QuickShape Snap"));
+    applicator.applyCommand(new KisCommandUtils::LambdaCommand(
+        [targetDev, sel, fgCol, op, preset, eraserOn, kind, imgStart, imgEnd, imgEllRect]() -> KUndo2Command * {
+            KisTransaction tx(targetDev);
+            KisPainter painter(targetDev, sel);
+            painter.setPaintColor(fgCol);
+            painter.setOpacityU8(quint8(qBound(1, qRound(op * 255.0), 255)));
+            if (eraserOn) {
+                painter.setCompositeOpId(COMPOSITE_ERASE);
+            }
+            if (preset) {
+                painter.setPaintOpPreset(preset, KisNodeSP(), KisImageSP());
+            }
+            if (kind == ShapeLine) {
+                KisDistanceInformation dist;
+                painter.paintLine(KisPaintInformation(imgStart, 1.0),
+                                  KisPaintInformation(imgEnd, 1.0), &dist);
+            } else {
+                painter.paintEllipse(imgEllRect);
+            }
+            return tx.endAndTake();
+        }));
+    applicator.end();
+
+    const QString label = (kind == ShapeLine) ? tr("Straight Line")
+                        : (kind == ShapeCircle) ? tr("Perfect Circle")
+                                                : tr("Smooth Ellipse");
+    MCanvasNotificationManager::instance()->notify(
+        tr("QuickShape"), tr("Snapped to %1").arg(label), MCanvasNoticeKind::Info);
 }
 
 void MCanvasOverlay::onOpacityChanged(qreal opacity)
@@ -2677,18 +3561,28 @@ void MCanvasOverlay::updateTransparentSwatchIcon()
 void MCanvasOverlay::updateColorSwatch()
 {
     QColor col("#FFFFFF");
+    QColor bgCol("#18181B");
     if (m_mainWindow && m_mainWindow->viewManager() && m_mainWindow->viewManager()->canvasResourceProvider()) {
-        col = m_mainWindow->viewManager()->canvasResourceProvider()->fgColor().toQColor();
+        auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+        col = rp->fgColor().toQColor();
+        bgCol = rp->bgColor().toQColor();
     }
     const QString accentHex = MCanvasTheme::loadConfig().accentColor.name();
     const bool transActive = m_separateEraserEnabled && !m_usingSeparateEraser && m_brushTransparentColor;
     const QString idleBorder = transActive
         ? QStringLiteral("rgba(255,255,255,95)")
-        : QStringLiteral("rgba(255,255,255,225)");
+        : QStringLiteral("rgba(255,255,255,230)");
     m_colorBtn->setStyleSheet(QStringLiteral(
         "QToolButton { background-color: %1; border: 2px solid %3; border-radius: 16px; }"
         "QToolButton:hover { border: 2px solid %2; }")
         .arg(col.name(), accentHex, idleBorder));
+
+    if (m_secondaryColorBtn) {
+        m_secondaryColorBtn->setStyleSheet(QStringLiteral(
+            "QToolButton { background-color: %1; border: 1.5px solid rgba(255,255,255,135); border-radius: 13px; }"
+            "QToolButton:hover { border: 2px solid %2; }")
+            .arg(bgCol.name(), accentHex));
+    }
 
     updateTransparentSwatchIcon();
 }
@@ -3306,26 +4200,23 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
                 // Clip Studio feel: tapping the Color swatch while in Transparent Color mode immediately switches back to painting color!
                 activatePaintBrushTool(false, false);
             } else {
-                togglePopoverDocker(
-                    {QStringLiteral("WideGamutColorSelector"),
-                     QStringLiteral("ColorSelectorNg"),
-                     QStringLiteral("SmallColorSelector")},
-                    tr("Colors"),
-                    m_rightPill,
-                    popoverAlignForBox(HudBoxId::ToolsBox),
-                    QSize(340, 430));
+                openColorsPopover();
             }
             return true;
         }
     }
 
-    // Clip Studio–style E (Separate Eraser toggle) & C (Transparent Color toggle) shortcuts when Separate Eraser mode is ON
-    if (m_separateEraserEnabled && isCanvasVisible() &&
+    // Canvas-level Quick Shortcuts: X (Swap Primary/Secondary Colors), Q (8-Sector Radial QuickMenu),
+    // plus Clip Studio E (Separate Eraser) & C (Transparent Color) when Separate Eraser mode is ON!
+    if (isCanvasVisible() &&
         !QApplication::activeModalWidget() && !QApplication::activePopupWidget() &&
         (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
         auto *ke = static_cast<QKeyEvent *>(event);
         const bool plainKey = (ke->modifiers() == Qt::NoModifier) && !ke->isAutoRepeat();
-        if (plainKey && (ke->key() == Qt::Key_E || ke->key() == Qt::Key_C)) {
+        const int key = ke->key();
+        const bool isMCanvasKey = (key == Qt::Key_Q || key == Qt::Key_X ||
+                                   (m_separateEraserEnabled && (key == Qt::Key_E || key == Qt::Key_C)));
+        if (plainKey && isMCanvasKey) {
             QWidget *fw = QApplication::focusWidget();
             const bool typingInField = fw && (qobject_cast<QLineEdit *>(fw) ||
                                               qobject_cast<QTextEdit *>(fw) ||
@@ -3337,7 +4228,19 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
                     event->accept();
                     return true;
                 }
-                if (ke->key() == Qt::Key_E) {
+                if (key == Qt::Key_Q) {
+                    if (m_radialMenu && m_radialMenu->isVisible()) {
+                        m_radialMenu->hide();
+                    } else {
+                        openRadialMenuAtCursor();
+                    }
+                    return true;
+                }
+                if (key == Qt::Key_X) {
+                    swapPrimarySecondaryColors();
+                    return true;
+                }
+                if (key == Qt::Key_E && m_separateEraserEnabled) {
                     const bool isBrushTool = (KoToolManager::instance()->activeToolId() == QStringLiteral("KritaShape/KisToolBrush"));
                     if (isBrushTool && m_usingSeparateEraser) {
                         activatePaintBrushTool(false, false);
@@ -3346,9 +4249,99 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
                     }
                     return true;
                 }
-                if (ke->key() == Qt::Key_C) {
+                if (key == Qt::Key_C && m_separateEraserEnabled) {
                     toggleTransparentColorMode();
                     return true;
+                }
+            }
+        }
+    }
+
+    // ===== QuickShape (Draw & Hold Still 420ms to Snap Straight Line / Circle / Ellipse) =====
+    if (m_quickShapeEnabled && isCanvasVisible() &&
+        !QApplication::activeModalWidget() && !QApplication::activePopupWidget() &&
+        (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonRelease)) {
+        if (QWidget *cw = qobject_cast<QWidget *>(watched)) {
+            const QString cls = QString::fromLatin1(cw->metaObject()->className());
+            if (cls.contains(QStringLiteral("KisOpenGLCanvas")) || cls.contains(QStringLiteral("KisQPainterCanvas"))) {
+                auto *me = static_cast<QMouseEvent *>(event);
+                const QPointF lpos = MCanvasCompat::eventLocalPos(me);
+                if (event->type() == QEvent::MouseButtonPress && me->button() == Qt::LeftButton &&
+                    KoToolManager::instance()->activeToolId() == QStringLiteral("KritaShape/KisToolBrush")) {
+                    m_qsTracking = true;
+                    m_qsSnapped = false;
+                    m_qsCanvasWidget = cw;
+                    m_qsPoints.clear();
+                    m_qsPoints.append(lpos);
+                    m_qsLastAnchor = lpos;
+                    if (m_quickShapeTimer) m_quickShapeTimer->stop();
+                } else if (event->type() == QEvent::MouseMove && m_qsTracking && !m_qsSnapped && cw == m_qsCanvasWidget) {
+                    if (m_qsPoints.isEmpty() || QLineF(m_qsPoints.last(), lpos).length() >= 2.5) {
+                        m_qsPoints.append(lpos);
+                    }
+                    if (QLineF(m_qsLastAnchor, lpos).length() >= 5.0) {
+                        m_qsLastAnchor = lpos;
+                        if (m_quickShapeTimer) m_quickShapeTimer->start();
+                    }
+                } else if (event->type() == QEvent::MouseButtonRelease && m_qsTracking) {
+                    m_qsTracking = false;
+                    m_qsSnapped = false;
+                    if (m_quickShapeTimer) m_quickShapeTimer->stop();
+                }
+            }
+        }
+    }
+
+    // ===== Multi-Touch Gestures (2-Finger Undo, 3-Finger Redo, 4-Finger Pure Canvas, 1-Finger Hold Eyedropper) =====
+    if (m_touchGesturesEnabled && isCanvasVisible() &&
+        !QApplication::activeModalWidget() && !QApplication::activePopupWidget() &&
+        (event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate || event->type() == QEvent::TouchEnd)) {
+        if (QWidget *cw = qobject_cast<QWidget *>(watched)) {
+            const QString cls = QString::fromLatin1(cw->metaObject()->className());
+            if (cls.contains(QStringLiteral("KisOpenGLCanvas")) || cls.contains(QStringLiteral("KisQPainterCanvas"))) {
+                auto *te = static_cast<QTouchEvent *>(event);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+                const auto pts = te->points();
+                const int nPts = int(pts.size());
+                const QPointF firstPos = nPts > 0 ? pts.first().position() : QPointF();
+                const QPoint firstGlobal = nPts > 0 ? pts.first().globalPosition().toPoint() : QPoint();
+#else
+                const auto pts = te->touchPoints();
+                const int nPts = int(pts.size());
+                const QPointF firstPos = nPts > 0 ? pts.first().pos() : QPointF();
+                const QPoint firstGlobal = nPts > 0 ? pts.first().screenPos().toPoint() : QPoint();
+#endif
+                if (event->type() == QEvent::TouchBegin) {
+                    m_touchMaxFingers = nPts;
+                    m_touchMovedTooFar = false;
+                    m_touchTimer.restart();
+                    m_touchFirstPos = firstPos;
+                    m_touchFirstGlobalPos = firstGlobal;
+                    if (nPts == 1 && m_touchHoldEyedropTimer) {
+                        m_touchHoldEyedropTimer->start();
+                    }
+                } else if (event->type() == QEvent::TouchUpdate) {
+                    if (nPts > m_touchMaxFingers) {
+                        m_touchMaxFingers = nPts;
+                        if (m_touchHoldEyedropTimer) m_touchHoldEyedropTimer->stop();
+                    }
+                    if (nPts > 0 && QLineF(m_touchFirstPos, firstPos).length() > 24.0) {
+                        m_touchMovedTooFar = true;
+                        if (m_touchHoldEyedropTimer) m_touchHoldEyedropTimer->stop();
+                    }
+                } else if (event->type() == QEvent::TouchEnd) {
+                    if (m_touchHoldEyedropTimer) m_touchHoldEyedropTimer->stop();
+                    const qint64 elapsed = m_touchTimer.elapsed();
+                    if (!m_touchMovedTooFar && elapsed <= 320 && m_touchMaxFingers >= 2) {
+                        if (m_touchMaxFingers == 2) {
+                            if (QAction *a = findAction(QStringLiteral("edit_undo"))) a->trigger();
+                        } else if (m_touchMaxFingers == 3) {
+                            if (QAction *a = findAction(QStringLiteral("edit_redo"))) a->trigger();
+                        } else if (m_touchMaxFingers >= 4) {
+                            setPureCanvasMode(!m_pureCanvasMode);
+                        }
+                    }
+                    m_touchMaxFingers = 0;
                 }
             }
         }

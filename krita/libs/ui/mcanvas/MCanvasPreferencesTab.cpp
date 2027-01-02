@@ -18,6 +18,7 @@
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -326,7 +327,62 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
     sepEraserHint->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 11px; background: transparent; border: none;"));
     brushLayout->addWidget(sepEraserHint);
 
+    m_quickShapeCheck = new QCheckBox(
+        tr("QuickShape: hold pen still at end of stroke to snap crisp lines & ellipses"), brushCard);
+    brushLayout->addWidget(m_quickShapeCheck);
+
+    m_touchGesturesCheck = new QCheckBox(
+        tr("Multi-Touch Gestures (2-finger Undo, 3-finger Redo, 4-finger Pure Canvas, Long-press Eyedropper)"), brushCard);
+    brushLayout->addWidget(m_touchGesturesCheck);
+
     root->addWidget(brushCard);
+
+    // ===== Section 2c: Cross-Device Library & Sync Folder =====
+    root->addWidget(makePrefsSection(tr("Library & Cross-Device Sync Folder"), content));
+
+    auto *syncCard = new QFrame(content);
+    syncCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *syncLay = new QVBoxLayout(syncCard);
+    syncLay->setContentsMargins(16, 14, 16, 14);
+    syncLay->setSpacing(8);
+
+    auto *syncRow = new QHBoxLayout();
+    m_syncFolderLabel = new QLabel(tr("Default (Pictures/mCanvas/Sketchbooks)"), syncCard);
+    m_syncFolderLabel->setStyleSheet(QStringLiteral("color: #E5E5EA; font-size: 12px; background: transparent; border: none;"));
+    m_syncFolderLabel->setWordWrap(true);
+
+    auto *browseSyncBtn = new QPushButton(tr("Choose Folder…"), syncCard);
+    browseSyncBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(browseSyncBtn, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(
+            this, tr("Choose Synced mCanvas Library Folder (Syncthing, Drive, Nextcloud, OneDrive)"),
+            m_customSyncFolder);
+        if (!dir.isEmpty()) {
+            m_customSyncFolder = dir;
+            m_syncFolderLabel->setText(dir);
+        }
+    });
+
+    auto *resetSyncBtn = new QPushButton(tr("Reset"), syncCard);
+    resetSyncBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(resetSyncBtn, &QPushButton::clicked, this, [this]() {
+        m_customSyncFolder.clear();
+        m_syncFolderLabel->setText(tr("Default (Pictures/mCanvas/Sketchbooks)"));
+    });
+
+    syncRow->addWidget(m_syncFolderLabel, 1);
+    syncRow->addWidget(browseSyncBtn);
+    syncRow->addWidget(resetSyncBtn);
+    syncLay->addLayout(syncRow);
+
+    auto *syncHint = new QLabel(
+        tr("Point to any Syncthing, Google Drive, OneDrive, or Nextcloud folder to keep Sketchbooks synced across desktop & Android."),
+        syncCard);
+    syncHint->setWordWrap(true);
+    syncHint->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 11px; background: transparent; border: none;"));
+    syncLay->addWidget(syncHint);
+
+    root->addWidget(syncCard);
 
     // ===== Section 3: Animation & Auto-Save =====
     root->addWidget(makePrefsSection(tr("Animation & Auto-Save"), content));
@@ -429,6 +485,18 @@ void MCanvasPreferencesTab::loadFromConfig(const MCanvasTheme::StyleConfig &styl
     if (m_separateEraserCheck) {
         m_separateEraserCheck->setChecked(style.separateEraserMode);
     }
+    if (m_quickShapeCheck) {
+        m_quickShapeCheck->setChecked(style.quickShapeEnabled);
+    }
+    if (m_touchGesturesCheck) {
+        m_touchGesturesCheck->setChecked(style.touchGesturesEnabled);
+    }
+    m_customSyncFolder = style.customSyncFolder;
+    if (m_syncFolderLabel) {
+        m_syncFolderLabel->setText(m_customSyncFolder.isEmpty()
+            ? tr("Default (Pictures/mCanvas/Sketchbooks)")
+            : m_customSyncFolder);
+    }
 
     m_thumbModeCombo->setCurrentIndex(qBound(0, timelineThumbMode, 3));
     m_autoSaveCheck->setChecked(autoSaveEnabled);
@@ -449,7 +517,10 @@ MCanvasTheme::StyleConfig MCanvasPreferencesTab::currentStyleConfig() const
     cfg.hudOpacityPercent = m_opacitySlider->value();
     cfg.hudButtonSize = m_btnSizeCombo->currentData().toInt();
     cfg.showSnapGuides = m_snapGuidesCheck->isChecked();
-    cfg.separateEraserMode = m_separateEraserCheck ? m_separateEraserCheck->isChecked() : false;
+    cfg.separateEraserMode = m_separateEraserCheck ? m_separateEraserCheck->isChecked() : true;
+    cfg.quickShapeEnabled = m_quickShapeCheck ? m_quickShapeCheck->isChecked() : true;
+    cfg.touchGesturesEnabled = m_touchGesturesCheck ? m_touchGesturesCheck->isChecked() : true;
+    cfg.customSyncFolder = m_customSyncFolder;
     return cfg;
 }
 

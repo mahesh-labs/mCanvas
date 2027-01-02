@@ -30,6 +30,24 @@ enum class MCanvasBookMediaKind {
     TextNote = 3
 };
 
+enum class MCanvasPaperTemplate {
+    Blank = 0,
+    DotGrid = 1,
+    SquareGrid = 2,
+    Lined = 3,
+    Isometric = 4,
+    Storyboard2x2 = 5,
+    Comic3Panel = 6
+};
+
+enum class MCanvasItemFrameStyle {
+    None = 0,
+    WashiTop = 1,
+    WashiCorners = 2,
+    Polaroid = 3,
+    CleanBorder = 4
+};
+
 struct MCanvasSketchbookItem {
     QString id;
     MCanvasBookMediaKind kind {MCanvasBookMediaKind::Image};
@@ -46,6 +64,7 @@ struct MCanvasSketchbookItem {
     qreal rotation {0.0};       // degrees
     qreal opacity {1.0};        // 0.05..1.0
     bool multiplyBlend {false}; // blends white-paper linework into cream paper texture
+    MCanvasItemFrameStyle frameStyle {MCanvasItemFrameStyle::None};
 
     // For TextNote items
     QString text;
@@ -59,6 +78,8 @@ struct MCanvasSketchbookPage {
     bool useCustomBg {false};
     QColor customBgColor {QColor(QStringLiteral("#F4EFE6"))};
     bool showPaperGrain {true};
+    MCanvasPaperTemplate paperTemplate {MCanvasPaperTemplate::Blank};
+    QString paintedKraRelPath; // Optional live .kra file for "Paint Directly on Page"
     QList<MCanvasSketchbookItem> items;
 };
 
@@ -150,6 +171,8 @@ bool importCoverImageIntoBundle(const MCanvasSketchbookDoc &doc,
 QImage loadArtworkOrImageFile(const QString &filePath);
 
 QString flipDirectionLabel(MCanvasBookFlipDir dir);
+QString paperTemplateLabel(MCanvasPaperTemplate tpl);
+QString frameStyleLabel(MCanvasItemFrameStyle style);
 
 } // namespace MCanvasSketchbookStore
 

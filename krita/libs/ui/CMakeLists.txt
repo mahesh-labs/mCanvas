@@ -58,6 +58,8 @@ set(kritaui_LIB_SRCS
     mcanvas/MCanvasIcons.cpp
     mcanvas/MCanvasTouchSlider.cpp
     mcanvas/MCanvasPopover.cpp
+    mcanvas/MCanvasReferenceWidget.cpp
+    mcanvas/MCanvasRadialMenu.cpp
     mcanvas/MCanvasSheets.cpp
     mcanvas/MCanvasNewCanvasDialog.cpp
     mcanvas/MCanvasSketchbookModel.cpp

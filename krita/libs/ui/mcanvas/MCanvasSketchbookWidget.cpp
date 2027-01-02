@@ -35,8 +35,10 @@
 #include <QMovie>
 #include <QPainter>
 #include <QPainterPath>
+#include <QProcess>
 #include <QPushButton>
 #include <QRadialGradient>
+#include <QRandomGenerator>
 #include <QScrollArea>
 #include <QSet>
 #include <QSlider>
@@ -58,6 +60,98 @@ inline QPointF mouseLocalPos(const QMouseEvent *e)
     return e->position();
 #else
     return e->localPos();
+#endif
+}
+
+QString ensurePaperFlipWav()
+{
+    static QString s_wavPath;
+    if (!s_wavPath.isEmpty() && QFileInfo::exists(s_wavPath)) {
+        return s_wavPath;
+    }
+    const QString path = QDir::temp().filePath(QStringLiteral("mcanvas_page_flip_sfx.wav"));
+    if (!QFileInfo::exists(path)) {
+        // Synthesize a gentle, crisp 165ms organic paper swish (filtered noise envelope, 22050Hz 16-bit mono)
+        const int sampleRate = 22050;
+        const int numSamples = (sampleRate * 165) / 1000;
+        QByteArray pcm(numSamples * 2, 0);
+        qint16 *out = reinterpret_cast<qint16 *>(pcm.data());
+        QRandomGenerator rng(133742u);
+        double lp = 0.0;
+        double prevLp = 0.0;
+        for (int i = 0; i < numSamples; ++i) {
+            const double u = double(i) / double(numSamples);
+            // Smooth attack + soft paper settle tail
+            const double env = qSin(u * M_PI) * qPow(1.0 - u, 0.75);
+            const double white = (double(rng.generate() % 65536) / 32768.0) - 1.0;
+            // Simple band-pass (remove harsh hiss & muddy sub-bass)
+            lp = lp * 0.72 + white * 0.28;
+            const double bp = lp - prevLp * 0.65;
+            prevLp = lp;
+            const double sample = qBound(-1.0, bp * env * 0.52, 1.0);
+            out[i] = static_cast<qint16>(sample * 32767.0);
+        }
+        QByteArray wav;
+        wav.reserve(44 + pcm.size());
+        auto putLE32 = [&](quint32 v) {
+            char b[4] = { char(v & 0xFF), char((v >> 8) & 0xFF), char((v >> 16) & 0xFF), char((v >> 24) & 0xFF) };
+            wav.append(b, 4);
+        };
+        auto putLE16 = [&](quint16 v) {
+            char b[2] = { char(v & 0xFF), char((v >> 8) & 0xFF) };
+            wav.append(b, 2);
+        };
+        wav.append("RIFF", 4);
+        putLE32(quint32(36 + pcm.size()));
+        wav.append("WAVEfmt ", 8);
+        putLE32(16);
+        putLE16(1); // PCM
+        putLE16(1); // mono
+        putLE32(sampleRate);
+        putLE32(sampleRate * 2);
+        putLE16(2);
+        putLE16(16);
+        wav.append("data", 4);
+        putLE32(quint32(pcm.size()));
+        wav.append(pcm);
+
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(wav);
+            f.close();
+        }
+    }
+    s_wavPath = path;
+    return s_wavPath;
+}
+
+void playPaperFlipSound()
+{
+    const QString wav = ensurePaperFlipWav();
+    if (!QFileInfo::exists(wav)) return;
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    const QString pw = QStandardPaths::findExecutable(QStringLiteral("pw-play"));
+    if (!pw.isEmpty()) {
+        QProcess::startDetached(pw, {QStringLiteral("--volume"), QStringLiteral("0.45"), wav});
+        return;
+    }
+    const QString pa = QStandardPaths::findExecutable(QStringLiteral("paplay"));
+    if (!pa.isEmpty()) {
+        QProcess::startDetached(pa, {wav});
+        return;
+    }
+    const QString ap = QStandardPaths::findExecutable(QStringLiteral("aplay"));
+    if (!ap.isEmpty()) {
+        QProcess::startDetached(ap, {QStringLiteral("-q"), wav});
+    }
+#elif defined(Q_OS_MACOS)
+    QProcess::startDetached(QStringLiteral("afplay"), {QStringLiteral("-v"), QStringLiteral("0.45"), wav});
+#elif defined(Q_OS_WIN)
+    QProcess::startDetached(QStringLiteral("powershell"), {
+        QStringLiteral("-NoProfile"), QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"),
+        QStringLiteral("-Command"),
+        QStringLiteral("(New-Object Media.SoundPlayer '%1').PlaySync()").arg(wav)
+    });
 #endif
 }
 } // namespace
@@ -87,7 +181,11 @@ public:
         });
         connect(m_flipAnim, &QVariantAnimation::finished, this, [this]() {
             m_flipping = false;
-            m_viewIndex = m_flipTargetIndex;
+            if (!m_flipCancelling) {
+                m_viewIndex = m_flipTargetIndex;
+            }
+            m_flipCancelling = false;
+            m_interactiveFlip = false;
             m_flipProgress = 0.0;
             m_flipFrontPix = QPixmap();
             m_flipBackPix = QPixmap();
@@ -151,6 +249,9 @@ public:
         }
         update();
     }
+
+    void setFlipSoundEnabled(bool enabled) { m_flipSoundEnabled = enabled; }
+    bool flipSoundEnabled() const { return m_flipSoundEnabled; }
 
     int viewIndex() const { return m_viewIndex; } // -1=Front Cover, 0..spreadCount-1=Spreads, spreadCount=Back Cover
 
@@ -353,27 +454,21 @@ protected:
 
         if (event->button() != Qt::LeftButton) return;
 
-        // Preview mode: clicking either half flips forward/backward based on Flip Direction!
+        // Preview mode: grab & drag corner to smoothly curl/turn page, or quick click to flip!
         if (m_previewMode) {
             const QRectF book = bookOuterRect();
             if (book.contains(pos)) {
                 bool goForward = true;
                 switch (m_doc->flipDir) {
-                case MCanvasBookFlipDir::RightToLeft:
-                    goForward = pos.x() >= book.center().x();
-                    break;
-                case MCanvasBookFlipDir::LeftToRight:
-                    goForward = pos.x() < book.center().x();
-                    break;
-                case MCanvasBookFlipDir::BottomToTop:
-                    goForward = pos.y() >= book.center().y();
-                    break;
-                case MCanvasBookFlipDir::TopToBottom:
-                    goForward = pos.y() < book.center().y();
-                    break;
+                case MCanvasBookFlipDir::RightToLeft: goForward = pos.x() >= book.center().x(); break;
+                case MCanvasBookFlipDir::LeftToRight: goForward = pos.x() < book.center().x(); break;
+                case MCanvasBookFlipDir::BottomToTop: goForward = pos.y() >= book.center().y(); break;
+                case MCanvasBookFlipDir::TopToBottom: goForward = pos.y() < book.center().y(); break;
                 }
-                if (goForward) stepForward();
-                else stepBackward();
+                m_cornerDragArmed = true;
+                m_cornerDragForward = goForward;
+                m_cornerDragStart = pos;
+                m_cornerDragBookRect = book;
             }
             return;
         }
@@ -421,7 +516,26 @@ protected:
             }
         }
 
-        // Clicked empty page background -> set that page as the active target page so + Art adds right to it!
+        // Clicked empty page background -> check if user grabbed the outer 12% page edge for interactive corner-drag turn!
+        const QRectF book = bookOuterRect();
+        if (book.contains(pos)) {
+            const bool vert = m_doc->isVerticalFlip();
+            const qreal edgeZone = vert ? book.height() * 0.12 : book.width() * 0.12;
+            const bool nearEdgeB = vert ? (pos.y() >= book.bottom() - edgeZone) : (pos.x() >= book.right() - edgeZone);
+            const bool nearEdgeA = vert ? (pos.y() <= book.top() + edgeZone) : (pos.x() <= book.left() + edgeZone);
+            if (nearEdgeB || nearEdgeA) {
+                bool goForward = nearEdgeB;
+                if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
+                    m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
+                    goForward = !goForward;
+                }
+                m_cornerDragArmed = true;
+                m_cornerDragForward = goForward;
+                m_cornerDragStart = pos;
+                m_cornerDragBookRect = book;
+            }
+        }
+
         for (int pgIdx : visPages) {
             const QRectF pgRect = rectForPageIndex(pgIdx);
             if (pgRect.contains(pos) && pgIdx >= 0 && pgIdx < m_doc->pages.size()) {
@@ -457,6 +571,36 @@ protected:
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
+        // Interactive tactile corner-drag 3D page turning!
+        if (m_doc && (m_cornerDragArmed || m_interactiveFlip)) {
+            const QPointF pos = mouseLocalPos(event);
+            const bool vert = m_doc->isVerticalFlip();
+            const qreal rawDelta = vert ? (pos.y() - m_cornerDragStart.y()) : (pos.x() - m_cornerDragStart.x());
+            // Positive sweep aligns with turning the grabbed leaf across the spine
+            bool sweepNeg = m_cornerDragForward;
+            if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
+                m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
+                sweepNeg = !m_cornerDragForward;
+            }
+            const qreal directedDelta = sweepNeg ? -rawDelta : rawDelta;
+            const qreal span = qMax(140.0, (vert ? m_cornerDragBookRect.height() : m_cornerDragBookRect.width()) * 0.72);
+
+            if (!m_interactiveFlip && directedDelta > 12.0) {
+                const int target = m_viewIndex + (m_cornerDragForward ? 1 : -1);
+                if (target >= -1 && target <= m_doc->spreadCount()) {
+                    prepareFlipBuffers(target);
+                    m_interactiveFlip = true;
+                    m_flipping = true;
+                    m_flipCancelling = false;
+                }
+            }
+            if (m_interactiveFlip) {
+                m_flipProgress = qBound(0.02, directedDelta / span, 0.98);
+                update();
+            }
+            return;
+        }
+
         if (!m_doc || m_dragMode == DragNone || m_selectedPage < 0) return;
         MCanvasSketchbookItem *it = findItem(m_selectedPage, m_selectedItemId);
         if (!it || m_dragPageRect.width() < 10.0 || m_dragPageRect.height() < 10.0) return;
@@ -531,6 +675,33 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
+        if (m_interactiveFlip || m_cornerDragArmed) {
+            const bool wasInteractive = m_interactiveFlip;
+            const bool goFwd = m_cornerDragForward;
+            m_cornerDragArmed = false;
+
+            if (wasInteractive) {
+                const bool commitTurn = (m_flipProgress >= 0.26);
+                m_flipCancelling = !commitTurn;
+                if (commitTurn && m_flipSoundEnabled) {
+                    playPaperFlipSound();
+                }
+                m_flipAnim->stop();
+                const int remainMs = commitTurn
+                    ? qBound(140, qRound((1.0 - m_flipProgress) * 460.0), 460)
+                    : qBound(120, qRound(m_flipProgress * 380.0), 380);
+                m_flipAnim->setDuration(remainMs);
+                m_flipAnim->setStartValue(m_flipProgress);
+                m_flipAnim->setEndValue(commitTurn ? 1.0 : 0.0);
+                m_flipAnim->start();
+            } else if (m_previewMode) {
+                // Quick click in Preview mode flips immediately!
+                if (goFwd) stepForward();
+                else stepBackward();
+            }
+            return;
+        }
+
         if (m_dragMode == DragNone) return;
 
         // If dragged across the spine onto the partner page in Two-Page Spread, transfer ownership cleanly!
@@ -976,17 +1147,16 @@ private:
         p.restore();
     }
 
-    void startFlipTo(int targetIdx)
+    bool prepareFlipBuffers(int targetIdx)
     {
-        if (!m_doc || targetIdx == m_viewIndex) return;
+        if (!m_doc || targetIdx == m_viewIndex) return false;
         const int clamped = qBound(-1, targetIdx, m_doc->spreadCount());
-        if (clamped == m_viewIndex) return;
+        if (clamped == m_viewIndex) return false;
 
         setSelectedItem(-1, QString());
         m_flipFromIndex = m_viewIndex;
         m_flipTargetIndex = clamped;
         m_flipForward = (clamped > m_viewIndex);
-        m_flipping = true;
         m_flipProgress = 0.0;
         m_flipFrontPix = QPixmap();
         m_flipBackPix = QPixmap();
@@ -1044,15 +1214,26 @@ private:
                 const auto spA = vert ? MCanvasSketchbookRender::SpineBottom : MCanvasSketchbookRender::SpineRight;
                 const auto spB = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
                 if (isFrontCov) {
-                    // Front cover unfolds leftward/upward into slotA (Page 1)
                     m_flipBackPix = renderPageToPixmap(pBookA, aBook, spA);
                 } else {
-                    // Back cover unfolds rightward/downward into slotB (last right/bottom page)
                     m_flipBackPix = renderPageToPixmap(pBookB, bBook, spB);
                 }
             }
         }
+        return true;
+    }
 
+    void startFlipTo(int targetIdx)
+    {
+        if (!prepareFlipBuffers(targetIdx)) return;
+        const bool fromIsBook = (m_flipFromIndex >= 0 && m_flipFromIndex < m_doc->spreadCount());
+        const bool toIsBook = (m_flipTargetIndex >= 0 && m_flipTargetIndex < m_doc->spreadCount());
+        m_flipping = true;
+        m_flipCancelling = false;
+        m_interactiveFlip = false;
+        if (m_flipSoundEnabled) {
+            playPaperFlipSound();
+        }
         m_flipAnim->stop();
         m_flipAnim->setDuration((!fromIsBook || !toIsBook) ? 660 : 560);
         m_flipAnim->setStartValue(0.0);
@@ -1800,6 +1981,13 @@ private:
     // Flip animation state (with HiDPI pre-rendered turning leaf pixmaps)
     QVariantAnimation *m_flipAnim {nullptr};
     bool m_flipping {false};
+    bool m_flipCancelling {false};
+    bool m_interactiveFlip {false};
+    bool m_cornerDragArmed {false};
+    bool m_cornerDragForward {true};
+    bool m_flipSoundEnabled {false};
+    QPointF m_cornerDragStart;
+    QRectF m_cornerDragBookRect;
     bool m_flipForward {true};
     int m_flipFromIndex {0};
     int m_flipTargetIndex {0};
@@ -1913,6 +2101,15 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     m_previewBtn->setCheckable(true);
     connect(m_previewBtn, &QPushButton::toggled, this, &MCanvasSketchbookWidget::onTogglePreviewMode);
     hLay->addWidget(m_previewBtn);
+
+    m_soundBtn = new QPushButton(tr("SFX"), m_headerBar);
+    m_soundBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    m_soundBtn->setCheckable(true);
+    m_soundBtn->setToolTip(tr("Toggle subtle tactile paper-turn sound effect"));
+    connect(m_soundBtn, &QPushButton::toggled, this, [this](bool on) {
+        if (m_stage) m_stage->setFlipSoundEnabled(on);
+    });
+    hLay->addWidget(m_soundBtn);
 
     auto *saveBtn = new QPushButton(tr("Save"), m_headerBar);
     saveBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
@@ -2030,6 +2227,12 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     m_movePageBtn->setToolTip(tr("Move this artwork to any page in the sketchbook"));
     connect(m_movePageBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onMoveSelectedToAnyPage);
     ibLay->addWidget(m_movePageBtn);
+
+    m_frameBtn = new QPushButton(tr("Frame ▾"), m_itemBar);
+    m_frameBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    m_frameBtn->setToolTip(tr("Add Washi Tape, Polaroid Frame, or Clean Gallery Border"));
+    connect(m_frameBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onSelectItemFrameMenu);
+    ibLay->addWidget(m_frameBtn);
 
     m_multiplyBtn = new QPushButton(tr("Multiply Paper"), m_itemBar);
     m_multiplyBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
@@ -2206,6 +2409,12 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     tpLay->addWidget(m_targetPageBBtn);
     ecLay->addWidget(m_targetPageWrap);
 
+    m_paintPageBtn = new QPushButton(tr("✎ Paint Page"), m_editControlsGroup);
+    m_paintPageBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    m_paintPageBtn->setToolTip(tr("Draw directly onto the active sketchbook page using mCanvas's full brush engine"));
+    connect(m_paintPageBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onPaintActivePage);
+    ecLay->addWidget(m_paintPageBtn);
+
     auto *importBtn = new QPushButton(tr("+ Art / GIF / Video"), m_editControlsGroup);
     importBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
     connect(importBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onImportMediaDialog);
@@ -2220,6 +2429,12 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     noteBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
     connect(noteBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onAddTextNote);
     ecLay->addWidget(noteBtn);
+
+    m_paperTplBtn = new QPushButton(tr("Paper ▾"), m_editControlsGroup);
+    m_paperTplBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    m_paperTplBtn->setToolTip(tr("Choose paper template (Dot Grid, Graph, Lined, Isometric, Storyboard, Comic)"));
+    connect(m_paperTplBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onSelectPaperTemplateMenu);
+    ecLay->addWidget(m_paperTplBtn);
 
     auto *addPageBtn = new QPushButton(tr("+ Add Page"), m_editControlsGroup);
     addPageBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
@@ -2557,6 +2772,12 @@ void MCanvasSketchbookWidget::onSelectionChanged(int pageIndex, const QString &i
 
     for (const MCanvasSketchbookItem &it : m_doc.pages[pageIndex].items) {
         if (it.id == itemId) {
+            if (m_frameBtn) {
+                m_frameBtn->setVisible(it.kind != MCanvasBookMediaKind::TextNote);
+                m_frameBtn->setText(it.frameStyle == MCanvasItemFrameStyle::None
+                    ? tr("Frame ▾")
+                    : MCanvasSketchbookStore::frameStyleLabel(it.frameStyle) + QStringLiteral(" ▾"));
+            }
             m_multiplyBtn->blockSignals(true);
             m_multiplyBtn->setChecked(it.multiplyBlend);
             m_multiplyBtn->setVisible(it.kind != MCanvasBookMediaKind::TextNote);
@@ -2696,6 +2917,164 @@ void MCanvasSketchbookWidget::moveSelectedItemToPage(int targetPageIndex)
                                  : targetPageIndex;
     m_stage->jumpAndSelectItem(targetSpread, targetPageIndex, moved.id, true);
     updateTopAndBottomBars();
+}
+
+void MCanvasSketchbookWidget::onPaintActivePage()
+{
+    if (m_doc.pages.isEmpty()) return;
+    if (m_stage->viewIndex() < 0 || m_stage->viewIndex() >= m_doc.spreadCount()) {
+        m_stage->jumpToViewIndex(0, false);
+    }
+    onSave();
+    const int pgIdx = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
+    MCanvasSketchbookPage &pg = m_doc.pages[pgIdx];
+    if (pg.id.isEmpty()) {
+        pg.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(12);
+    }
+    if (pg.paintedKraRelPath.isEmpty()) {
+        pg.paintedKraRelPath = QStringLiteral("assets/painted_page_%1.kra").arg(pg.id);
+    }
+    QDir(m_doc.bundleDir).mkpath(QStringLiteral("assets"));
+    const QString kraAbs = m_doc.assetAbsolutePath(pg.paintedKraRelPath);
+    const QColor paperCol = pg.useCustomBg ? pg.customBgColor : m_doc.paperColor;
+    onSave();
+    Q_EMIT requestPaintPageInStudio(kraAbs, pgIdx, QSize(m_doc.pageWidthPx, m_doc.pageHeightPx), m_doc.dpi, paperCol);
+}
+
+void MCanvasSketchbookWidget::applyPaintedPageImage(int pageIndex, const QString &kraRelPath, const QImage &rendered)
+{
+    if (pageIndex < 0 || pageIndex >= m_doc.pages.size() || rendered.isNull()) return;
+    MCanvasSketchbookPage &pg = m_doc.pages[pageIndex];
+    if (!kraRelPath.isEmpty()) {
+        pg.paintedKraRelPath = kraRelPath;
+    }
+    QDir(m_doc.bundleDir).mkpath(QStringLiteral("assets"));
+    const QString pngRel = QStringLiteral("assets/painted_page_%1.png").arg(pg.id);
+    const QString pngAbs = m_doc.assetAbsolutePath(pngRel);
+    rendered.save(pngAbs, "PNG");
+
+    const QString paintedId = QStringLiteral("painted_%1").arg(pg.id);
+    bool updated = false;
+    for (MCanvasSketchbookItem &it : pg.items) {
+        if (it.id == paintedId) {
+            it.assetRelPath = pngRel;
+            it.x = 0.0; it.y = 0.0; it.w = 1.0; it.h = 1.0;
+            it.rotation = 0.0;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        MCanvasSketchbookItem it;
+        it.id = paintedId;
+        it.kind = MCanvasBookMediaKind::Image;
+        it.assetRelPath = pngRel;
+        it.originalName = tr("Painted Page %1").arg(pageIndex + 1);
+        it.x = 0.0; it.y = 0.0; it.w = 1.0; it.h = 1.0;
+        it.rotation = 0.0;
+        it.opacity = 1.0;
+        it.multiplyBlend = false;
+        pg.items.prepend(it);
+    }
+
+    m_stage->invalidateItemCache(paintedId);
+    markDirty();
+    onSave();
+    const int targetSpread = (m_doc.layoutMode == MCanvasBookLayoutMode::TwoPageSpread)
+                                 ? (pageIndex / 2)
+                                 : pageIndex;
+    m_stage->jumpToViewIndex(targetSpread, false);
+    m_stage->setActivePageIndex(pageIndex);
+    m_stage->refreshAfterEdit();
+    updateTopAndBottomBars();
+}
+
+void MCanvasSketchbookWidget::onSelectPaperTemplateMenu()
+{
+    if (m_doc.pages.isEmpty()) return;
+    const int pgIdx = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
+    const MCanvasPaperTemplate cur = m_doc.pages[pgIdx].paperTemplate;
+
+    QMenu menu(this);
+    const MCanvasPaperTemplate allTpls[] = {
+        MCanvasPaperTemplate::Blank,
+        MCanvasPaperTemplate::DotGrid,
+        MCanvasPaperTemplate::SquareGrid,
+        MCanvasPaperTemplate::Lined,
+        MCanvasPaperTemplate::Isometric,
+        MCanvasPaperTemplate::Storyboard2x2,
+        MCanvasPaperTemplate::Comic3Panel
+    };
+    for (MCanvasPaperTemplate tpl : allTpls) {
+        QAction *a = menu.addAction(MCanvasSketchbookStore::paperTemplateLabel(tpl));
+        a->setCheckable(true);
+        a->setChecked(tpl == cur);
+        connect(a, &QAction::triggered, this, [this, pgIdx, tpl]() {
+            m_doc.pages[pgIdx].paperTemplate = tpl;
+            markDirty();
+            onSave();
+            m_stage->update();
+            updateTopAndBottomBars();
+        });
+    }
+    menu.addSeparator();
+    QAction *applyAll = menu.addAction(tr("Apply Current Template to All Pages"));
+    connect(applyAll, &QAction::triggered, this, [this, cur]() {
+        for (MCanvasSketchbookPage &pg : m_doc.pages) {
+            pg.paperTemplate = cur;
+        }
+        markDirty();
+        onSave();
+        m_stage->update();
+    });
+
+    if (m_paperTplBtn) {
+        menu.exec(m_paperTplBtn->mapToGlobal(QPoint(0, -menu.sizeHint().height() - 4)));
+    } else {
+        menu.exec(QCursor::pos());
+    }
+}
+
+void MCanvasSketchbookWidget::onSelectItemFrameMenu()
+{
+    if (m_selPageIndex < 0 || m_selPageIndex >= m_doc.pages.size() || m_selItemId.isEmpty()) return;
+    MCanvasItemFrameStyle cur = MCanvasItemFrameStyle::None;
+    for (const auto &it : m_doc.pages[m_selPageIndex].items) {
+        if (it.id == m_selItemId) { cur = it.frameStyle; break; }
+    }
+
+    QMenu menu(this);
+    const MCanvasItemFrameStyle allStyles[] = {
+        MCanvasItemFrameStyle::None,
+        MCanvasItemFrameStyle::WashiTop,
+        MCanvasItemFrameStyle::WashiCorners,
+        MCanvasItemFrameStyle::Polaroid,
+        MCanvasItemFrameStyle::CleanBorder
+    };
+    for (MCanvasItemFrameStyle st : allStyles) {
+        QAction *a = menu.addAction(MCanvasSketchbookStore::frameStyleLabel(st));
+        a->setCheckable(true);
+        a->setChecked(st == cur);
+        connect(a, &QAction::triggered, this, [this, st]() {
+            if (m_selPageIndex < 0 || m_selPageIndex >= m_doc.pages.size()) return;
+            for (auto &it : m_doc.pages[m_selPageIndex].items) {
+                if (it.id == m_selItemId) {
+                    it.frameStyle = st;
+                    markDirty();
+                    onSave();
+                    m_stage->update();
+                    onSelectionChanged(m_selPageIndex, m_selItemId);
+                    break;
+                }
+            }
+        });
+    }
+
+    if (m_frameBtn) {
+        menu.exec(m_frameBtn->mapToGlobal(QPoint(0, m_frameBtn->height() + 4)));
+    } else {
+        menu.exec(QCursor::pos());
+    }
 }
 
 void MCanvasSketchbookWidget::updateTopAndBottomBars()

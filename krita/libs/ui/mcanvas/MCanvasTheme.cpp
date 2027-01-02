@@ -54,6 +54,9 @@ StyleConfig defaultConfig()
 #endif
     cfg.showSnapGuides = true;
     cfg.separateEraserMode = true;
+    cfg.quickShapeEnabled = true;
+    cfg.touchGesturesEnabled = true;
+    cfg.customSyncFolder.clear();
     return cfg;
 }
 
@@ -71,6 +74,9 @@ StyleConfig loadConfig()
     cfg.hudButtonSize = qBound(30, grp.readEntry(QStringLiteral("HudButtonSize"), cfg.hudButtonSize), 46);
     cfg.showSnapGuides = grp.readEntry(QStringLiteral("ShowSnapGuides"), cfg.showSnapGuides);
     cfg.separateEraserMode = grp.readEntry(QStringLiteral("SeparateEraserMode"), cfg.separateEraserMode);
+    cfg.quickShapeEnabled = grp.readEntry(QStringLiteral("QuickShapeEnabled"), cfg.quickShapeEnabled);
+    cfg.touchGesturesEnabled = grp.readEntry(QStringLiteral("TouchGesturesEnabled"), cfg.touchGesturesEnabled);
+    cfg.customSyncFolder = grp.readEntry(QStringLiteral("CustomSyncFolder"), QString());
     return cfg;
 }
 
@@ -84,6 +90,9 @@ void saveConfig(const StyleConfig &cfg)
     grp.writeEntry(QStringLiteral("HudButtonSize"), qBound(30, cfg.hudButtonSize, 46));
     grp.writeEntry(QStringLiteral("ShowSnapGuides"), cfg.showSnapGuides);
     grp.writeEntry(QStringLiteral("SeparateEraserMode"), cfg.separateEraserMode);
+    grp.writeEntry(QStringLiteral("QuickShapeEnabled"), cfg.quickShapeEnabled);
+    grp.writeEntry(QStringLiteral("TouchGesturesEnabled"), cfg.touchGesturesEnabled);
+    grp.writeEntry(QStringLiteral("CustomSyncFolder"), cfg.customSyncFolder);
     grp.sync();
 }
 

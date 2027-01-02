@@ -26,6 +26,9 @@ struct StyleConfig {
     int hudButtonSize {36};      // 30..46 px
     bool showSnapGuides {true};
     bool separateEraserMode {true}; // Default true = Clip Studio separate eraser + transparent color swatch; false = Krita shared eraser mode
+    bool quickShapeEnabled {true};
+    bool touchGesturesEnabled {true};
+    QString customSyncFolder;
 };
 
 class Notifier : public QObject

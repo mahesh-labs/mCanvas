@@ -7,16 +7,22 @@
 
 #include "kis_types.h"
 
+#include <QColor>
+#include <QElapsedTimer>
 #include <QMap>
 #include <QObject>
 #include <QPoint>
+#include <QPointF>
 #include <QPointer>
 #include <QRect>
 #include <QStringList>
+#include <QVector>
 
 class KisMainWindow;
 class MCanvasGalleryWidget;
 class MCanvasPopover;
+class MCanvasRadialMenu;
+class MCanvasReferenceWidget;
 class MCanvasSketchbookWidget;
 class MCanvasToastHost;
 class MCanvasTouchSlider;
@@ -94,8 +100,23 @@ private Q_SLOTS:
     void onActiveViewChanged();
     void onActiveToolChanged();
     void onForegroundColorChanged(const KoColor &color);
+    void onBackgroundColorChanged(const KoColor &color);
     void onOpacityChanged(qreal opacity);
     void onPaintOpPresetChanged(const KisPaintOpPresetSP preset);
+    void swapPrimarySecondaryColors();
+    void toggleReferenceWindow();
+    void toggleGrayscaleValueCheck();
+    void openRadialMenuAtCursor();
+    void executeRadialAction(const QString &actionId);
+    void applyWorkspacePreset(const QString &presetId);
+    void exportSocialTimelapse();
+    void openOnionSkinMenu();
+    void openSketchbookPageInStudio(const QString &kraAbsPath,
+                                    int pageIndex,
+                                    const QSize &pagePx,
+                                    qreal dpi,
+                                    const QColor &paperColor);
+    void returnToSketchbookFromStudio();
     void syncBrushAndUndoState();
     void togglePopoverDocker(const QStringList &candidateDockerIds,
                              const QString &title,
@@ -146,6 +167,12 @@ private:
     void restoreClassicDesktopChrome();
     void updateColorSwatch();
     void updateTransparentSwatchIcon();
+    void recordRecentColor(const QColor &color);
+    QWidget *buildRecentColorsStrip();
+    void openColorsPopover();
+    void removeValueCheckLayerIfPresent(bool rememberWasActive = false);
+    void performQuickShapeSnap();
+    void sampleCanvasColorAtGlobalPos(const QPoint &globalPos);
     void loadSeparateEraserMemory();
     void saveSeparateEraserMemory();
     KisPaintOpPresetSP resolvePresetByName(const QString &name, bool fallbackToEraser) const;
@@ -165,11 +192,14 @@ private:
     MCanvasGalleryWidget *m_galleryWidget {nullptr};
     MCanvasSketchbookWidget *m_sketchbookWidget {nullptr};
     MCanvasPopover *m_popover {nullptr};
+    MCanvasReferenceWidget *m_refWidget {nullptr};
+    MCanvasRadialMenu *m_radialMenu {nullptr};
 
     // Draggable / Snappable HUD Boxes (each with drag grip at the END!)
     QFrame *m_leftPill {nullptr};         // Unified Menu + Document/AutoSave HUD
     QBoxLayout *m_leftLayout {nullptr};
     QLabel *m_leftGrip {nullptr};
+    QPushButton *m_returnToBookBtn {nullptr};
     QFrame *m_docDivider {nullptr};
     QWidget *m_docStatusWrap {nullptr};
     QBoxLayout *m_docStatusLayout {nullptr};
@@ -221,7 +251,9 @@ private:
     QToolButton *m_toolOptsBtn {nullptr};
     QToolButton *m_addDockerBtn {nullptr};
     QToolButton *m_colorBtn {nullptr};
+    QToolButton *m_secondaryColorBtn {nullptr};
     QToolButton *m_transparentColorBtn {nullptr};
+    QList<QColor> m_recentColors;
     QStringList m_pinnedDockerIds;
     QMap<QString, QToolButton *> m_pinnedDockerButtons;
 
@@ -259,6 +291,9 @@ private:
     QToolButton *m_timelineCloseBtn {nullptr};
     QLabel *m_timelineLayerBadge {nullptr};
     QComboBox *m_timelineThumbCombo {nullptr};
+    QToolButton *m_prevKeyframeBtn {nullptr};
+    QToolButton *m_nextKeyframeBtn {nullptr};
+    QToolButton *m_onionSkinBtn {nullptr};
     int m_timelineThumbMode {0}; // 0=No, 1=Small, 2=Medium, 3=Large
     int m_timelineDrawerHeight {220}; // Unified height preserved across Timeline <-> Curves
     bool m_timelineResizing {false};
@@ -282,6 +317,31 @@ private:
     bool m_colorPressActive {false};
     bool m_colorDragging {false};
     QPoint m_colorPressGlobalPos;
+
+    // Multi-Touch Gestures & QuickShape state
+    bool m_quickShapeEnabled {true};
+    bool m_touchGesturesEnabled {true};
+    bool m_qsTracking {false};
+    bool m_qsSnapped {false};
+    QVector<QPointF> m_qsPoints;
+    QPointF m_qsLastAnchor;
+    QPointer<QWidget> m_qsCanvasWidget;
+    QTimer *m_quickShapeTimer {nullptr};
+
+    int m_touchMaxFingers {0};
+    bool m_touchMovedTooFar {false};
+    QElapsedTimer m_touchTimer;
+    QPointF m_touchFirstPos;
+    QPoint m_touchFirstGlobalPos;
+    QTimer *m_touchHoldEyedropTimer {nullptr};
+
+    // Paint-Directly-on-Sketchbook-Page session state
+    int m_paintingBookPageIndex {-1};
+    QString m_paintingBookKraAbsPath;
+    QString m_paintingBookKraRelPath;
+
+    // Non-destructive Grayscale Value Check state
+    bool m_valueCheckActive {false};
 
     // Auto-Save & Theme state
     QTimer *m_autoSaveTimer {nullptr};

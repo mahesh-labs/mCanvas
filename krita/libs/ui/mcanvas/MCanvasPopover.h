@@ -32,6 +32,7 @@ public:
 
     void hostDocker(QDockWidget *dock, const QString &titleOverride = QString());
     void hostCustomWidget(QWidget *widget, const QString &title, const QString &key);
+    void setTopAccessoryWidget(QWidget *accessory);
     void releaseContent();
 
     QString activeKey() const { return m_activeKey; }
@@ -59,6 +60,7 @@ private:
     QPointer<QDockWidget> m_hostedDock;
     QPointer<QWidget> m_hostedDockInner;
     QPointer<QWidget> m_customWidget;
+    QPointer<QWidget> m_accessoryWidget;
 
     QString m_activeKey;
     bool m_pinned {false};

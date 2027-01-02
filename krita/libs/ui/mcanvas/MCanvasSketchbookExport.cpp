@@ -458,6 +458,143 @@ void paintBackCover(QPainter &painter,
     painter.restore();
 }
 
+static void paintPaperTemplate(QPainter &painter,
+                               const QRectF &pageRect,
+                               MCanvasPaperTemplate tpl,
+                               const QColor &paperCol)
+{
+    if (tpl == MCanvasPaperTemplate::Blank) {
+        return;
+    }
+    painter.save();
+    const bool dark = (paperCol.lightness() < 120);
+    const QColor ink = dark ? QColor(235, 235, 245, 42) : QColor(42, 36, 30, 44);
+    const QColor panelInk = dark ? QColor(235, 235, 245, 95) : QColor(36, 32, 28, 120);
+    const qreal marginX = pageRect.width() * 0.065;
+    const qreal marginY = pageRect.height() * 0.055;
+    const QRectF inner = pageRect.adjusted(marginX, marginY, -marginX, -marginY);
+
+    if (tpl == MCanvasPaperTemplate::DotGrid) {
+        const qreal step = qMax(10.0, pageRect.width() / 22.0);
+        const qreal dotR = qBound(0.8, pageRect.width() * 0.0022, 2.2);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(ink.darker(115));
+        for (qreal y = inner.top(); y <= inner.bottom() + 0.5; y += step) {
+            for (qreal x = inner.left(); x <= inner.right() + 0.5; x += step) {
+                painter.drawEllipse(QPointF(x, y), dotR, dotR);
+            }
+        }
+    } else if (tpl == MCanvasPaperTemplate::SquareGrid) {
+        const qreal step = qMax(10.0, pageRect.width() / 22.0);
+        painter.setPen(QPen(ink, qMax(0.6, pageRect.width() * 0.0012)));
+        for (qreal x = inner.left(); x <= inner.right() + 0.5; x += step) {
+            painter.drawLine(QPointF(x, inner.top()), QPointF(x, inner.bottom()));
+        }
+        for (qreal y = inner.top(); y <= inner.bottom() + 0.5; y += step) {
+            painter.drawLine(QPointF(inner.left(), y), QPointF(inner.right(), y));
+        }
+    } else if (tpl == MCanvasPaperTemplate::Lined) {
+        const qreal step = qMax(12.0, pageRect.height() / 24.0);
+        painter.setPen(QPen(ink, qMax(0.6, pageRect.width() * 0.0014)));
+        for (qreal y = inner.top() + step; y <= inner.bottom(); y += step) {
+            painter.drawLine(QPointF(inner.left(), y), QPointF(inner.right(), y));
+        }
+        // Subtle vertical notebook margin line
+        QColor marginCol = dark ? QColor(248, 113, 113, 45) : QColor(185, 58, 58, 48);
+        painter.setPen(QPen(marginCol, qMax(0.7, pageRect.width() * 0.0015)));
+        const qreal mx = inner.left() + inner.width() * 0.08;
+        painter.drawLine(QPointF(mx, inner.top()), QPointF(mx, inner.bottom()));
+    } else if (tpl == MCanvasPaperTemplate::Isometric) {
+        painter.setClipRect(inner);
+        const qreal step = qMax(14.0, pageRect.width() / 16.0);
+        painter.setPen(QPen(ink, qMax(0.6, pageRect.width() * 0.0012)));
+        // Vertical lines
+        for (qreal x = inner.left(); x <= inner.right() + step; x += step) {
+            painter.drawLine(QPointF(x, inner.top()), QPointF(x, inner.bottom()));
+        }
+        // +/- 30 degree diagonals
+        const qreal dy = inner.width() * 0.57735;
+        const qreal diagStep = step * 1.1547;
+        for (qreal y = inner.top() - dy; y <= inner.bottom() + dy; y += diagStep) {
+            painter.drawLine(QPointF(inner.left(), y), QPointF(inner.right(), y + dy));
+            painter.drawLine(QPointF(inner.left(), y + dy), QPointF(inner.right(), y));
+        }
+    } else if (tpl == MCanvasPaperTemplate::Storyboard2x2) {
+        const qreal gapX = inner.width() * 0.055;
+        const qreal gapY = inner.height() * 0.065;
+        const qreal pw = (inner.width() - gapX) * 0.5;
+        const qreal ph = pw * (9.0 / 16.0);
+        const qreal noteH = qMax(16.0, inner.height() * 0.09);
+        const qreal totalH = ph * 2.0 + noteH * 2.0 + gapY * 1.5;
+        const qreal startY = inner.top() + qMax(0.0, (inner.height() - totalH) * 0.45);
+        const qreal penW = qMax(1.0, pageRect.width() * 0.0022);
+
+        for (int row = 0; row < 2; ++row) {
+            for (int col = 0; col < 2; ++col) {
+                const qreal x = inner.left() + col * (pw + gapX);
+                const qreal y = startY + row * (ph + noteH + gapY);
+                const QRectF frame(x, y, pw, ph);
+                painter.setPen(QPen(panelInk, penW));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawRect(frame);
+
+                // Caption lines underneath each 16:9 storyboard frame
+                painter.setPen(QPen(ink, qMax(0.6, penW * 0.55)));
+                for (int l = 1; l <= 2; ++l) {
+                    const qreal ly = frame.bottom() + (noteH * 0.42) * l;
+                    painter.drawLine(QPointF(x, ly), QPointF(x + pw, ly));
+                }
+            }
+        }
+    } else if (tpl == MCanvasPaperTemplate::Comic3Panel) {
+        const qreal gap = qMax(8.0, inner.height() * 0.028);
+        const qreal penW = qMax(1.2, pageRect.width() * 0.0028);
+        painter.setPen(QPen(panelInk, penW));
+        painter.setBrush(Qt::NoBrush);
+
+        const qreal h1 = inner.height() * 0.30;
+        const qreal h2 = inner.height() * 0.34;
+        const qreal h3 = inner.height() - h1 - h2 - gap * 2.0;
+
+        // Top wide establishing panel
+        painter.drawRect(QRectF(inner.left(), inner.top(), inner.width(), h1));
+        // Middle split 2-column panels
+        const qreal midY = inner.top() + h1 + gap;
+        const qreal wLeft = inner.width() * 0.46;
+        painter.drawRect(QRectF(inner.left(), midY, wLeft, h2));
+        painter.drawRect(QRectF(inner.left() + wLeft + gap, midY, inner.width() - wLeft - gap, h2));
+        // Bottom full-width impact panel
+        painter.drawRect(QRectF(inner.left(), midY + h2 + gap, inner.width(), qMax(10.0, h3)));
+    }
+    painter.restore();
+}
+
+static void paintWashiStrip(QPainter &painter, const QRectF &stripRect, qreal angleDeg, const QColor &tapeColor)
+{
+    painter.save();
+    painter.translate(stripRect.center());
+    painter.rotate(angleDeg);
+    const QRectF local(-stripRect.width() * 0.5, -stripRect.height() * 0.5, stripRect.width(), stripRect.height());
+
+    // Subtle jagged torn-paper left/right edges
+    QPainterPath path;
+    const qreal jag = qMax(1.5, local.height() * 0.14);
+    path.moveTo(local.left(), local.top());
+    path.lineTo(local.right(), local.top());
+    path.lineTo(local.right() - jag, local.top() + local.height() * 0.33);
+    path.lineTo(local.right(), local.top() + local.height() * 0.66);
+    path.lineTo(local.right() - jag, local.bottom());
+    path.lineTo(local.left(), local.bottom());
+    path.lineTo(local.left() + jag, local.top() + local.height() * 0.66);
+    path.lineTo(local.left(), local.top() + local.height() * 0.33);
+    path.closeSubpath();
+
+    painter.setPen(QPen(QColor(255, 255, 255, 55), 0.7));
+    painter.setBrush(tapeColor);
+    painter.drawPath(path);
+    painter.restore();
+}
+
 void paintPage(QPainter &painter,
                const QRectF &pageRect,
                const MCanvasSketchbookDoc &doc,
@@ -498,6 +635,9 @@ void paintPage(QPainter &painter,
         painter.drawTiledPixmap(pageRect, paperGrainTile());
     }
 
+    // 2b. Optional paper template (Dot Grid, Graph, Lined, Isometric, Storyboard, Comic)
+    paintPaperTemplate(painter, pageRect, pg.paperTemplate, paperCol);
+
     // 3. Placed items (images, animated GIF frames, video frames/posters, text notes)
     for (const MCanvasSketchbookItem &it : pg.items) {
         if (!skipItemId.isEmpty() && it.id == skipItemId) {
@@ -511,13 +651,37 @@ void paintPage(QPainter &painter,
 
         painter.save();
         painter.setOpacity(qBound(0.05, it.opacity, 1.0));
-        if (it.multiplyBlend && it.kind != MCanvasBookMediaKind::TextNote) {
-            painter.setCompositionMode(QPainter::CompositionMode_Multiply);
-        }
         if (qAbs(it.rotation) > 0.01) {
             painter.translate(itemRect.center());
             painter.rotate(it.rotation);
             painter.translate(-itemRect.center());
+        }
+
+        // Optional behind-item frame (Polaroid / Clean Gallery Border)
+        QRectF mediaRect = itemRect;
+        if (it.kind != MCanvasBookMediaKind::TextNote && it.frameStyle == MCanvasItemFrameStyle::Polaroid) {
+            const qreal pad = qBound(4.0, qMin(itemRect.width(), itemRect.height()) * 0.055, 16.0);
+            const qreal botPad = pad * 2.7;
+            const QRectF frameR = itemRect.adjusted(-pad, -pad, pad, botPad);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(0, 0, 0, 48));
+            painter.drawRoundedRect(frameR.translated(2.5, 4.5), 2.5, 2.5);
+            painter.setBrush(QColor("#FAF8F4"));
+            painter.setPen(QPen(QColor(0, 0, 0, 26), 0.9));
+            painter.drawRoundedRect(frameR, 2.0, 2.0);
+        } else if (it.kind != MCanvasBookMediaKind::TextNote && it.frameStyle == MCanvasItemFrameStyle::CleanBorder) {
+            const qreal pad = qBound(3.0, qMin(itemRect.width(), itemRect.height()) * 0.032, 10.0);
+            const QRectF frameR = itemRect.adjusted(-pad, -pad, pad, pad);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(0, 0, 0, 38));
+            painter.drawRect(frameR.translated(2.0, 3.0));
+            painter.setBrush(QColor("#FFFFFF"));
+            painter.setPen(QPen(QColor(30, 28, 26, 48), 1.0));
+            painter.drawRect(frameR);
+        }
+
+        if (it.multiplyBlend && it.kind != MCanvasBookMediaKind::TextNote) {
+            painter.setCompositionMode(QPainter::CompositionMode_Multiply);
         }
 
         if (it.kind == MCanvasBookMediaKind::TextNote) {
@@ -526,28 +690,28 @@ void paintPage(QPainter &painter,
                                          it.bold);
             painter.setFont(tf);
             painter.setPen(it.textColor);
-            painter.drawText(itemRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, it.text);
+            painter.drawText(mediaRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, it.text);
         } else {
             const QImage img = resolvedImages.value(it.id);
             if (!img.isNull()) {
-                painter.drawImage(itemRect, img);
+                painter.drawImage(mediaRect, img);
             } else {
                 // Clean placeholder if asset missing or video has no ffmpeg poster
-                painter.fillRect(itemRect, QColor(30, 30, 38, 220));
+                painter.fillRect(mediaRect, QColor(30, 30, 38, 220));
                 painter.setPen(QColor("#E5E5EA"));
                 QFont pf;
-                pf.setPixelSize(qMax(10, qRound(itemRect.height() * 0.08)));
+                pf.setPixelSize(qMax(10, qRound(mediaRect.height() * 0.08)));
                 painter.setFont(pf);
                 const QString label = (it.kind == MCanvasBookMediaKind::Video)
                                           ? QStringLiteral("▶  %1").arg(it.originalName)
                                           : it.originalName;
-                painter.drawText(itemRect, Qt::AlignCenter | Qt::TextWordWrap, label);
+                painter.drawText(mediaRect, Qt::AlignCenter | Qt::TextWordWrap, label);
             }
 
             // Subtle video badge on static/PDF render or corner indicator
             if (it.kind == MCanvasBookMediaKind::Video) {
-                const qreal sz = qBound(18.0, qMin(itemRect.width(), itemRect.height()) * 0.14, 34.0);
-                const QRectF bRect(itemRect.right() - sz - 6.0, itemRect.bottom() - sz - 6.0, sz, sz);
+                const qreal sz = qBound(18.0, qMin(mediaRect.width(), mediaRect.height()) * 0.14, 34.0);
+                const QRectF bRect(mediaRect.right() - sz - 6.0, mediaRect.bottom() - sz - 6.0, sz, sz);
                 painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(QColor(14, 14, 18, 175));
@@ -559,6 +723,23 @@ void paintPage(QPainter &painter,
                 tri.lineTo(bRect.center().x() - sz * 0.16, bRect.center().y() + sz * 0.22);
                 tri.closeSubpath();
                 painter.drawPath(tri);
+            }
+
+            // Washi tape decorative overlays (always SourceOver so tape stays translucent pastel)
+            if (it.frameStyle == MCanvasItemFrameStyle::WashiTop) {
+                painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+                const qreal tw = qBound(28.0, mediaRect.width() * 0.34, 96.0);
+                const qreal th = qBound(10.0, mediaRect.height() * 0.085, 22.0);
+                const QRectF tapeR(mediaRect.center().x() - tw * 0.5, mediaRect.top() - th * 0.45, tw, th);
+                paintWashiStrip(painter, tapeR, -3.5, QColor(186, 170, 228, 165));
+            } else if (it.frameStyle == MCanvasItemFrameStyle::WashiCorners) {
+                painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+                const qreal tw = qBound(24.0, qMin(mediaRect.width(), mediaRect.height()) * 0.28, 72.0);
+                const qreal th = qBound(9.0, tw * 0.28, 18.0);
+                const QRectF tlR(mediaRect.left() - tw * 0.28, mediaRect.top() + th * 0.15, tw, th);
+                const QRectF brR(mediaRect.right() - tw * 0.72, mediaRect.bottom() - th * 1.15, tw, th);
+                paintWashiStrip(painter, tlR, -38.0, QColor(225, 198, 152, 175));
+                paintWashiStrip(painter, brR, -38.0, QColor(168, 206, 190, 175));
             }
         }
 
@@ -851,6 +1032,7 @@ bool exportToWeb(const MCanvasSketchbookDoc &doc,
         QJsonObject po;
         po.insert(QStringLiteral("bg"), pg.useCustomBg ? pg.customBgColor.name() : doc.paperColor.name());
         po.insert(QStringLiteral("grain"), pg.showPaperGrain && doc.paperGrain);
+        po.insert(QStringLiteral("tpl"), int(pg.paperTemplate));
         QJsonArray itemsArr;
         for (const MCanvasSketchbookItem &it : pg.items) {
             QJsonObject io;
@@ -864,6 +1046,7 @@ bool exportToWeb(const MCanvasSketchbookDoc &doc,
             io.insert(QStringLiteral("rot"), it.rotation);
             io.insert(QStringLiteral("op"), it.opacity);
             io.insert(QStringLiteral("mul"), it.multiplyBlend);
+            io.insert(QStringLiteral("frame"), int(it.frameStyle));
             io.insert(QStringLiteral("text"), it.text);
             io.insert(QStringLiteral("textColor"), it.textColor.name());
             io.insert(QStringLiteral("fontSize"), it.fontSize);
@@ -905,6 +1088,15 @@ bool exportToWeb(const MCanvasSketchbookDoc &doc,
   .item img, .item video { width:100%; height:100%; object-fit:fill; display:block; }
   .item.mul { mix-blend-mode:multiply; }
   .item.note { white-space:pre-wrap; line-height:1.35; overflow:hidden; }
+  .item.frame-polaroid { padding:6px 6px 20px; background:#FAF8F4; border:1px solid rgba(0,0,0,.12); box-shadow:2px 5px 14px rgba(0,0,0,.22); border-radius:2px; }
+  .item.frame-border { padding:4px; background:#FFFFFF; border:1px solid rgba(30,28,26,.22); box-shadow:1px 3px 10px rgba(0,0,0,.16); }
+  .washi-top { position:absolute; top:-8px; left:33%; width:34%; height:14px; background:rgba(186,170,228,.66); transform:rotate(-3.5deg); pointer-events:none; z-index:6; }
+  .washi-tl { position:absolute; top:2px; left:-10px; width:36px; height:12px; background:rgba(225,198,152,.70); transform:rotate(-38deg); pointer-events:none; z-index:6; }
+  .washi-br { position:absolute; bottom:2px; right:-10px; width:36px; height:12px; background:rgba(168,206,190,.70); transform:rotate(-38deg); pointer-events:none; z-index:6; }
+  .tpl-dot { background-image:radial-gradient(rgba(42,36,30,.22) 1.1px, transparent 1.1px); background-size:18px 18px; }
+  .tpl-grid { background-image:linear-gradient(to right, rgba(42,36,30,.14) 1px, transparent 1px), linear-gradient(to bottom, rgba(42,36,30,.14) 1px, transparent 1px); background-size:18px 18px; }
+  .tpl-lined { background-image:linear-gradient(to bottom, transparent 94%, rgba(42,36,30,.18) 95%); background-size:100% 22px; }
+  .tpl-iso { background-image:linear-gradient(30deg, rgba(42,36,30,.12) 1px, transparent 1px), linear-gradient(150deg, rgba(42,36,30,.12) 1px, transparent 1px); background-size:24px 14px; }
   .book-ribbon { position:absolute; left:50%; transform:translateX(-50%); bottom:-22px; width:16px; height:26px; clip-path:polygon(0 0,100% 0,100% 100%,50% 70%,0 100%); z-index:-1; }
   /* True 3D Spine-Hinged Turning Leaf */
   .turn-leaf { position:absolute; transform-style:preserve-3d; z-index:20; pointer-events:none; will-change:transform; transition:transform .62s cubic-bezier(.38,.05,.22,1); }
@@ -999,13 +1191,24 @@ function buildPageEl(idx, pw, ph, spineClass, cornerRadiusCss, numAlign) {
   el.className = 'page ' + (pg && pg.grain ? 'grain ' : '') + spineClass;
   el.style.width = pw + 'px';
   el.style.height = ph + 'px';
-  el.style.background = pg ? pg.bg : BOOK.paperColor;
+  el.style.backgroundColor = pg ? pg.bg : BOOK.paperColor;
   el.style.borderRadius = cornerRadiusCss;
   if (!pg) return el;
 
+  const tplMap = { 1: 'tpl-dot', 2: 'tpl-grid', 3: 'tpl-lined', 4: 'tpl-iso' };
+  if (pg.tpl && tplMap[pg.tpl]) {
+    const ov = document.createElement('div');
+    ov.className = tplMap[pg.tpl];
+    ov.style.position = 'absolute'; ov.style.inset = '5.5% 6.5%'; ov.style.pointerEvents = 'none';
+    el.appendChild(ov);
+  }
+
   for (const it of pg.items) {
     const box = document.createElement('div');
-    box.className = 'item' + (it.mul ? ' mul' : '') + (it.kind === 3 ? ' note' : '');
+    let fCls = '';
+    if (it.frame === 3) fCls = ' frame-polaroid';
+    else if (it.frame === 4) fCls = ' frame-border';
+    box.className = 'item' + (it.mul ? ' mul' : '') + (it.kind === 3 ? ' note' : '') + fCls;
     box.style.left = (it.x * 100) + '%';
     box.style.top = (it.y * 100) + '%';
     box.style.width = (it.w * 100) + '%';
@@ -1029,6 +1232,12 @@ function buildPageEl(idx, pw, ph, spineClass, cornerRadiusCss, numAlign) {
       const im = document.createElement('img');
       im.src = it.src; im.draggable = false;
       box.appendChild(im);
+    }
+    if (it.frame === 1) {
+      const t = document.createElement('div'); t.className = 'washi-top'; box.appendChild(t);
+    } else if (it.frame === 2) {
+      const t1 = document.createElement('div'); t1.className = 'washi-tl'; box.appendChild(t1);
+      const t2 = document.createElement('div'); t2.className = 'washi-br'; box.appendChild(t2);
     }
     el.appendChild(box);
   }

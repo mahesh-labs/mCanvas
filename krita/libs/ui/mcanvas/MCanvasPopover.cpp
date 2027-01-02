@@ -105,7 +105,27 @@ void MCanvasPopover::releaseContent()
         m_customWidget = nullptr;
     }
 
+    if (m_accessoryWidget) {
+        m_bodyLayout->removeWidget(m_accessoryWidget);
+        m_accessoryWidget->deleteLater();
+        m_accessoryWidget = nullptr;
+    }
+
     m_activeKey.clear();
+}
+
+void MCanvasPopover::setTopAccessoryWidget(QWidget *accessory)
+{
+    if (m_accessoryWidget) {
+        m_bodyLayout->removeWidget(m_accessoryWidget);
+        m_accessoryWidget->deleteLater();
+        m_accessoryWidget = nullptr;
+    }
+    if (!accessory) return;
+    m_accessoryWidget = accessory;
+    accessory->setParent(m_bodyContainer);
+    m_bodyLayout->insertWidget(0, accessory);
+    accessory->show();
 }
 
 void MCanvasPopover::hostDocker(QDockWidget *dock, const QString &titleOverride)

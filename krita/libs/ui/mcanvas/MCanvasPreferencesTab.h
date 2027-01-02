@@ -77,6 +77,10 @@ private:
     QComboBox *m_btnSizeCombo {nullptr};
     QCheckBox *m_snapGuidesCheck {nullptr};
     QCheckBox *m_separateEraserCheck {nullptr};
+    QCheckBox *m_quickShapeCheck {nullptr};
+    QCheckBox *m_touchGesturesCheck {nullptr};
+    QLabel *m_syncFolderLabel {nullptr};
+    QString m_customSyncFolder;
 
     QComboBox *m_thumbModeCombo {nullptr};
     QCheckBox *m_autoSaveCheck {nullptr};

@@ -40,6 +40,11 @@ Q_SIGNALS:
     void requestSwitchToClassicUI();
     void requestSetAutoSave(bool enabled, int intervalSec);
     void requestSetThemeMode(int themeMode);
+    void requestApplyWorkspacePreset(const QString &presetId);
+    void requestToggleReferenceWindow();
+    void requestToggleGrayscaleCheck();
+    void requestOpenRadialMenu();
+    void requestExportSocialTimelapse();
 
 private:
     QAction *findAction(const QString &name) const;

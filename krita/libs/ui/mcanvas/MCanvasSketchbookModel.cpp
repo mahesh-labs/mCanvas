@@ -3,6 +3,7 @@
  */
 
 #include "MCanvasSketchbookModel.h"
+#include "MCanvasTheme.h"
 
 #include <KoStore.h>
 
@@ -86,6 +87,7 @@ QJsonObject itemToJson(const MCanvasSketchbookItem &it)
     o.insert(QStringLiteral("rotation"), it.rotation);
     o.insert(QStringLiteral("opacity"), it.opacity);
     o.insert(QStringLiteral("multiplyBlend"), it.multiplyBlend);
+    o.insert(QStringLiteral("frameStyle"), int(it.frameStyle));
     o.insert(QStringLiteral("text"), it.text);
     o.insert(QStringLiteral("textColor"), it.textColor.name(QColor::HexArgb));
     o.insert(QStringLiteral("fontSize"), it.fontSize);
@@ -109,6 +111,7 @@ MCanvasSketchbookItem itemFromJson(const QJsonObject &o)
     it.rotation = o.value(QStringLiteral("rotation")).toDouble(0.0);
     it.opacity = qBound(0.05, o.value(QStringLiteral("opacity")).toDouble(1.0), 1.0);
     it.multiplyBlend = o.value(QStringLiteral("multiplyBlend")).toBool(false);
+    it.frameStyle = static_cast<MCanvasItemFrameStyle>(qBound(0, o.value(QStringLiteral("frameStyle")).toInt(0), 4));
     it.text = o.value(QStringLiteral("text")).toString();
     const QColor tc(o.value(QStringLiteral("textColor")).toString(QStringLiteral("#2A2622")));
     if (tc.isValid()) it.textColor = tc;
@@ -190,6 +193,13 @@ namespace MCanvasSketchbookStore {
 
 QString sketchbooksRootDir()
 {
+    const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
+    if (!customSync.isEmpty()) {
+        QDir syncDir(QDir(customSync).filePath(QStringLiteral("Sketchbooks")));
+        if (syncDir.exists() || syncDir.mkpath(QStringLiteral("."))) {
+            return syncDir.absolutePath();
+        }
+    }
 #ifdef Q_OS_ANDROID
     QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (base.isEmpty()) base = QDir::homePath();
@@ -275,6 +285,10 @@ bool saveSketchbook(MCanvasSketchbookDoc &doc, QString *errorOut)
         po.insert(QStringLiteral("useCustomBg"), pg.useCustomBg);
         po.insert(QStringLiteral("customBgColor"), pg.customBgColor.name());
         po.insert(QStringLiteral("showPaperGrain"), pg.showPaperGrain);
+        po.insert(QStringLiteral("paperTemplate"), int(pg.paperTemplate));
+        if (!pg.paintedKraRelPath.isEmpty()) {
+            po.insert(QStringLiteral("paintedKraRelPath"), pg.paintedKraRelPath);
+        }
         QJsonArray itemsArr;
         for (const MCanvasSketchbookItem &it : pg.items) {
             itemsArr.append(itemToJson(it));
@@ -336,6 +350,8 @@ bool loadSketchbook(const QString &bundleDir, MCanvasSketchbookDoc *outDoc, QStr
         const QColor bg(po.value(QStringLiteral("customBgColor")).toString(doc.paperColor.name()));
         pg.customBgColor = bg.isValid() ? bg : doc.paperColor;
         pg.showPaperGrain = po.value(QStringLiteral("showPaperGrain")).toBool(true);
+        pg.paperTemplate = static_cast<MCanvasPaperTemplate>(qBound(0, po.value(QStringLiteral("paperTemplate")).toInt(0), 6));
+        pg.paintedKraRelPath = po.value(QStringLiteral("paintedKraRelPath")).toString();
         const QJsonArray itemsArr = po.value(QStringLiteral("items")).toArray();
         for (const QJsonValue &iv : itemsArr) {
             pg.items.append(itemFromJson(iv.toObject()));
@@ -617,6 +633,32 @@ QString flipDirectionLabel(MCanvasBookFlipDir dir)
     case MCanvasBookFlipDir::TopToBottom: return QStringLiteral("Top → Bottom (Bottom-Bound Pad)");
     }
     return QStringLiteral("Right → Left");
+}
+
+QString paperTemplateLabel(MCanvasPaperTemplate tpl)
+{
+    switch (tpl) {
+    case MCanvasPaperTemplate::Blank:         return QStringLiteral("Blank Paper");
+    case MCanvasPaperTemplate::DotGrid:       return QStringLiteral("Dot Grid");
+    case MCanvasPaperTemplate::SquareGrid:    return QStringLiteral("Graph Grid");
+    case MCanvasPaperTemplate::Lined:         return QStringLiteral("Ruled Lined");
+    case MCanvasPaperTemplate::Isometric:     return QStringLiteral("Isometric Grid");
+    case MCanvasPaperTemplate::Storyboard2x2: return QStringLiteral("Storyboard 2×2");
+    case MCanvasPaperTemplate::Comic3Panel:   return QStringLiteral("Comic 3-Panel");
+    }
+    return QStringLiteral("Blank Paper");
+}
+
+QString frameStyleLabel(MCanvasItemFrameStyle style)
+{
+    switch (style) {
+    case MCanvasItemFrameStyle::None:         return QStringLiteral("No Frame");
+    case MCanvasItemFrameStyle::WashiTop:     return QStringLiteral("Washi Tape (Top)");
+    case MCanvasItemFrameStyle::WashiCorners: return QStringLiteral("Washi Tape (Corners)");
+    case MCanvasItemFrameStyle::Polaroid:     return QStringLiteral("Polaroid Frame");
+    case MCanvasItemFrameStyle::CleanBorder:  return QStringLiteral("Gallery Border");
+    }
+    return QStringLiteral("No Frame");
 }
 
 } // namespace MCanvasSketchbookStore

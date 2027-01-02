@@ -256,6 +256,12 @@ QWidget *MCanvasActionsSheet::buildFileTab(bool autoSaveEnabled, int autoSaveInt
     layout->addWidget(createActionRow(tr("Export Image…"), QStringLiteral("file_export_file")));
     layout->addWidget(createActionRow(tr("Export PDF…"), QStringLiteral("file_export_pdf")));
     layout->addWidget(createActionRow(tr("Render Animation…"), QStringLiteral("render_animation")));
+    layout->addWidget(createCustomRow(
+        tr("Export Social Timelapse (16:9 / 9:16)…"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestExportSocialTimelapse();
+        }));
     layout->addWidget(createActionRow(tr("Close Document"), QStringLiteral("file_close")));
 
     layout->addWidget(makeSectionLabel(tr("App & Resources"), container));
@@ -320,6 +326,47 @@ QWidget *MCanvasActionsSheet::buildViewTab(bool edgeRailOnRight, int themeMode)
     }
     connect(themeGroup, &QButtonGroup::idClicked, this, &MCanvasActionsSheet::requestSetThemeMode);
     layout->addWidget(themeFrame);
+
+    layout->addWidget(makeSectionLabel(tr("Studio Companion & Checks"), container));
+    layout->addWidget(createCustomRow(
+        tr("Floating Reference Image Window"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestToggleReferenceWindow();
+        }));
+    layout->addWidget(createCustomRow(
+        tr("Grayscale Value Check (Toggle)"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestToggleGrayscaleCheck();
+        }));
+    layout->addWidget(createCustomRow(
+        tr("Open Radial QuickMenu  [Q]"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestOpenRadialMenu();
+        }));
+
+    layout->addWidget(makeSectionLabel(tr("One-Click Studio Layouts"), container));
+    auto *wsGrid = new QGridLayout();
+    wsGrid->setContentsMargins(0, 0, 0, 0);
+    wsGrid->setSpacing(6);
+    const QList<QPair<QString, QString>> wsPresets = {
+        {QStringLiteral("illustration"), tr("Illustration")},
+        {QStringLiteral("animation"),    tr("2D Animation")},
+        {QStringLiteral("lefthanded"),   tr("Left-Handed")},
+        {QStringLiteral("minimal"),      tr("Minimal Focus")},
+    };
+    for (int i = 0; i < wsPresets.size(); ++i) {
+        auto *b = new QPushButton(wsPresets[i].second, container);
+        b->setObjectName(QStringLiteral("mcanvasChipBtn"));
+        connect(b, &QPushButton::clicked, this, [this, id = wsPresets[i].first]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestApplyWorkspacePreset(id);
+        });
+        wsGrid->addWidget(b, i / 2, i % 2);
+    }
+    layout->addLayout(wsGrid);
 
     layout->addWidget(makeSectionLabel(tr("Canvas View"), container));
     layout->addWidget(createActionRow(tr("Fit Canvas to Screen"), QStringLiteral("zoom_to_fit")));

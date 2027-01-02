@@ -42,8 +42,19 @@ public:
     bool hasOpenSketchbook() const { return !m_doc.bundleDir.isEmpty(); }
     const MCanvasSketchbookDoc &document() const { return m_doc; }
 
+    /**
+     * Called by MCanvasOverlay after the user finishes painting a sketchbook page
+     * in the full drawing studio and taps "← Return to Sketchbook".
+     */
+    void applyPaintedPageImage(int pageIndex, const QString &kraRelPath, const QImage &rendered);
+
 Q_SIGNALS:
     void closedAndSaved();
+    void requestPaintPageInStudio(const QString &kraAbsPath,
+                                  int pageIndex,
+                                  const QSize &pagePx,
+                                  qreal dpi,
+                                  const QColor &paperColor);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -66,6 +77,9 @@ private Q_SLOTS:
     void onActivePageChanged();
     void onMoveSelectedToOtherSpreadPage();
     void onMoveSelectedToAnyPage();
+    void onPaintActivePage();
+    void onSelectPaperTemplateMenu();
+    void onSelectItemFrameMenu();
 
 private:
     void markDirty();
@@ -87,6 +101,7 @@ private:
     QPushButton *m_bookModeBtn {nullptr};
     QPushButton *m_overviewModeBtn {nullptr};
     QPushButton *m_previewBtn {nullptr};
+    QPushButton *m_soundBtn {nullptr};
     QPushButton *m_propsBtn {nullptr};
 
     // Center content stack: 0 = 3D Book Stage, 1 = Page Overview Grid
@@ -100,6 +115,7 @@ private:
     QFrame *m_itemBar {nullptr};
     QPushButton *m_otherPageBtn {nullptr};
     QPushButton *m_movePageBtn {nullptr};
+    QPushButton *m_frameBtn {nullptr};
     QPushButton *m_multiplyBtn {nullptr};
     QPushButton *m_playPauseBtn {nullptr};
     QSlider *m_itemOpacitySlider {nullptr};
@@ -115,6 +131,8 @@ private:
     QFrame *m_targetPageWrap {nullptr};
     QPushButton *m_targetPageABtn {nullptr};
     QPushButton *m_targetPageBBtn {nullptr};
+    QPushButton *m_paperTplBtn {nullptr};
+    QPushButton *m_paintPageBtn {nullptr};
 };
 
 #endif // MCANVAS_SKETCHBOOK_WIDGET_H
