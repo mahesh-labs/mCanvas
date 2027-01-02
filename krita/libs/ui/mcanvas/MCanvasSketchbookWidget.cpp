@@ -720,13 +720,27 @@ protected:
             return;
         }
 
-        // Hover cue: gently lift a tactile mini dog-ear curl when hovering near an outer page corner!
+        // Hover cue: gently lift a tactile mini dog-ear curl ONLY when hovering a real turnable interior page!
         if (m_doc && m_dragMode == DragNone && !m_flipping &&
             m_viewIndex >= 0 && m_viewIndex < m_doc->spreadCount()) {
             bool goFwd = true;
-            const bool overCorner = hitTestOuterCornerZone(pos, &goFwd) &&
-                                    ((m_viewIndex + (goFwd ? 1 : -1)) >= -1) &&
-                                    ((m_viewIndex + (goFwd ? 1 : -1)) <= m_doc->spreadCount());
+            bool overCorner = false;
+            if (hitTestOuterCornerZone(pos, &goFwd)) {
+                const int nextView = m_viewIndex + (goFwd ? 1 : -1);
+                if (nextView >= 0 && nextView < m_doc->spreadCount()) {
+                    QRectF aR, bR;
+                    int pA = -1, pB = -1;
+                    computePageRects(m_viewIndex, &aR, &bR, &pA, &pB);
+                    const bool isSingle = (m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage) || bR.isNull();
+                    bool sweepBtoA = goFwd;
+                    if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
+                        m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
+                        sweepBtoA = !goFwd;
+                    }
+                    const int hoveredPage = isSingle ? pA : (sweepBtoA ? pB : pA);
+                    overCorner = (hoveredPage >= 0);
+                }
+            }
             if (overCorner != m_hoverCornerActive || overCorner) {
                 m_hoverCornerActive = overCorner;
                 m_hoverCornerForward = goFwd;
@@ -1486,22 +1500,78 @@ private:
 
     QPointF constrainCurlPoint(const QPointF &rawPt) const
     {
-        QPointF p = rawPt;
-        // 1. Keep pointer on the turning side of the starting corner (no backward fold past outer edge)
-        const QPointF d = p - m_curlCorner;
-        const qreal proj = d.x() * m_curlInwardDir.x() + d.y() * m_curlInwardDir.y();
-        if (proj < 3.0) {
-            p += m_curlInwardDir * (3.0 - proj);
+        auto clampPhysical = [this](QPointF p) -> QPointF {
+            // 1. Keep pointer on the turning side of the starting corner (no backward fold past outer edge)
+            const QPointF d = p - m_curlCorner;
+            const qreal proj = d.x() * m_curlInwardDir.x() + d.y() * m_curlInwardDir.y();
+            if (proj < 3.0) {
+                p += m_curlInwardDir * (3.0 - proj);
+            }
+            // 2. Physical paper constraint: paper attached to spine cannot stretch past near or far spine hinge!
+            p = clampPointToRadius(p, m_curlHingeNear, qMax(10.0, m_curlReachNear - 0.5));
+            p = clampPointToRadius(p, m_curlHingeFar,  qMax(10.0, m_curlReachFar - 0.5));
+            return p;
+        };
+
+        QPointF p = clampPhysical(rawPt);
+
+        // 3. Keep the reflected curled sheet cleanly inside the visible stage bounds so the top/bottom
+        //    edge of the turning page never gets chopped flat off the viewport edge!
+        const QRectF &R = m_curlPageRect;
+        if (!R.isNull() && width() > 60 && height() > 60) {
+            const bool vert = (m_doc && m_doc->isVerticalFlip());
+            const QPolygonF pagePoly({R.topLeft(), R.topRight(), R.bottomRight(), R.bottomLeft()});
+            const qreal margin = 8.0;
+            const QRectF safeBox(margin, margin, qMax(20.0, width() - 2.0 * margin), qMax(20.0, height() - 2.0 * margin));
+
+            auto flapFitsInStage = [&](const QPointF &cand) -> bool {
+                const QPointF D = cand - m_curlCorner;
+                const qreal len = qSqrt(D.x() * D.x() + D.y() * D.y());
+                if (len < 1.0) return true;
+                const QPointF N = D / len;
+                const QPointF mid = (m_curlCorner + cand) * 0.5;
+                const QPolygonF peeled = clipPolygonHalfPlane(pagePoly, mid, N, false);
+                for (const QPointF &pt : peeled) {
+                    const QPointF rpt = reflectPointAcrossLine(pt, mid, N);
+                    if (!safeBox.contains(rpt)) return false;
+                }
+                return true;
+            };
+
+            if (!flapFitsInStage(p)) {
+                // Blend perpendicular tilt smoothly toward horizontal/vertical fold until the whole flap fits
+                qreal lo = 0.0;
+                qreal hi = 1.0;
+                QPointF best = p;
+                for (int iter = 0; iter < 7; ++iter) {
+                    const qreal midT = 0.5 * (lo + hi);
+                    QPointF test = p;
+                    if (vert) {
+                        test.setX(m_curlCorner.x() + (p.x() - m_curlCorner.x()) * (1.0 - midT));
+                    } else {
+                        test.setY(m_curlCorner.y() + (p.y() - m_curlCorner.y()) * (1.0 - midT));
+                    }
+                    test = clampPhysical(test);
+                    if (flapFitsInStage(test)) {
+                        best = test;
+                        hi = midT;
+                    } else {
+                        lo = midT;
+                    }
+                }
+                p = best;
+            }
         }
-        // 2. Physical paper constraint: paper attached to spine cannot stretch past near or far spine hinge!
-        p = clampPointToRadius(p, m_curlHingeNear, qMax(10.0, m_curlReachNear - 0.5));
-        p = clampPointToRadius(p, m_curlHingeFar,  qMax(10.0, m_curlReachFar - 0.5));
         return p;
     }
 
     void paintHoverCornerPeek(QPainter &p) const
     {
         if (!m_hoverCornerActive || !m_doc || m_flipping || m_dragMode != DragNone) return;
+        const int nextView = m_viewIndex + (m_hoverCornerForward ? 1 : -1);
+        // Never show a paper corner curl on the last page (back cover) or before page 1 (front cover)!
+        if (nextView < 0 || nextView >= m_doc->spreadCount()) return;
+
         QRectF aR, bR;
         int pA = -1, pB = -1;
         computePageRects(m_viewIndex, &aR, &bR, &pA, &pB);
@@ -1513,7 +1583,11 @@ private:
             m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
             sweepBtoA = !m_hoverCornerForward;
         }
-        const QRectF &R = isSingle ? aR : (sweepBtoA ? bR : aR);
+        const bool isSlotB = !isSingle && sweepBtoA;
+        const int hoveredPage = isSingle ? pA : (isSlotB ? pB : pA);
+        if (hoveredPage < 0) return;
+
+        const QRectF &R = isSingle ? aR : (isSlotB ? bR : aR);
         if (R.isNull()) return;
 
         // Pick closest outer corner of R to hover cursor
@@ -1543,7 +1617,7 @@ private:
 
         // Closer to the corner -> gently lifts a little more (20..42px tactile dog-ear!)
         const qreal dist = QLineF(m_hoverPos, corner).length();
-        const qreal peekLen = qBound(18.0, 46.0 - dist * 0.25, 42.0);
+        const qreal peekLen = qBound(22.0, 48.0 - dist * 0.25, 44.0);
         const QPointF P = corner + inward * peekLen;
         const QPointF mid = (corner + P) * 0.5;
         const QPointF N = inward;
@@ -1556,32 +1630,54 @@ private:
             flap << reflectPointAcrossLine(pt, mid, N);
         }
 
+        // Clip BOTH the peeled corner AND the lifted flap to the exact rounded page contour
+        // so zero sharp square corners ever poke outside rounded Moleskine corners!
+        const QPainterPath roundedPage = pageContourPath(R, isSlotB, vert);
+        const QTransform refTx = reflectionTransformAcrossLine(mid, N);
+        QPainterPath peeledPath;
+        peeledPath.addPolygon(peeled);
+        peeledPath.closeSubpath();
+        const QPainterPath clippedPeeled = peeledPath.intersected(roundedPage);
+
+        QPainterPath flapPath;
+        flapPath.addPolygon(flap);
+        flapPath.closeSubpath();
+        const QPainterPath clippedFlap = flapPath.intersected(refTx.map(roundedPage));
+        if (clippedPeeled.isEmpty() || clippedFlap.isEmpty()) return;
+
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
-        // Subtle revealed paper underneath with inner crease shadow
+        p.setClipPath(roundedPage);
+
+        // 1. Subtle revealed paper underneath with soft inner crease shadow
         p.setPen(Qt::NoPen);
-        p.setBrush(m_doc->paperColor.darker(114));
-        p.drawPolygon(peeled);
+        p.setBrush(m_doc->paperColor.darker(108));
+        p.drawPath(clippedPeeled);
 
         QLinearGradient underSh(mid, corner);
-        underSh.setColorAt(0.0, QColor(14, 12, 10, 88));
-        underSh.setColorAt(0.75, QColor(14, 12, 10, 20));
+        underSh.setColorAt(0.0, QColor(14, 12, 10, 74));
+        underSh.setColorAt(0.65, QColor(14, 12, 10, 16));
         underSh.setColorAt(1.0, QColor(14, 12, 10, 0));
         p.setBrush(underSh);
-        p.drawPolygon(peeled);
+        p.drawPath(clippedPeeled);
 
-        // Subtle drop shadow under the lifted dog-ear
-        p.setBrush(QColor(0, 0, 0, 42));
-        p.drawPolygon(flap.translated(N * 3.0));
+        // 2. Smooth 4-step feathered shadow under the lifted dog-ear (no hard L-shaped box border!)
+        constexpr int kHoverShadowSteps = 4;
+        for (int s = kHoverShadowSteps; s >= 1; --s) {
+            const qreal t = qreal(s) / qreal(kHoverShadowSteps);
+            const int alpha = qMax(2, qRound((1.0 - t * 0.72) * 16.0));
+            p.setBrush(QColor(12, 10, 8, alpha));
+            p.drawPath(clippedFlap.translated(N * (t * 4.5)));
+        }
 
-        // Lifted dog-ear reverse paper curl with warm lighting
+        // 3. Lifted dog-ear reverse paper curl with warm lighting & delicate paper edge
         QLinearGradient flapGrad(mid, P);
-        flapGrad.setColorAt(0.0, m_doc->paperColor.darker(112));
-        flapGrad.setColorAt(0.35, m_doc->paperColor.lighter(108));
-        flapGrad.setColorAt(1.0, m_doc->paperColor.darker(104));
+        flapGrad.setColorAt(0.0, m_doc->paperColor.darker(110));
+        flapGrad.setColorAt(0.32, m_doc->paperColor.lighter(107));
+        flapGrad.setColorAt(1.0, m_doc->paperColor.darker(103));
         p.setBrush(flapGrad);
-        p.setPen(QPen(QColor(0, 0, 0, 44), 0.9));
-        p.drawPolygon(flap);
+        p.setPen(QPen(QColor(0, 0, 0, 26), 0.75));
+        p.drawPath(clippedFlap);
         p.restore();
     }
 
@@ -1600,29 +1696,38 @@ private:
 
         const auto spA = vert ? MCanvasSketchbookRender::SpineBottom : MCanvasSketchbookRender::SpineRight;
         const auto spB = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
+        const QPainterPath pagePathA = pageContourPath(aFrom, false, vert);
+        const QPainterPath pagePathB = isSingle ? QPainterPath() : pageContourPath(bFrom, true, vert);
+        const QPainterPath bookPagesClip = isSingle ? pagePathA : pagePathA.united(pagePathB);
 
         // 1. Paint underlying stationary spread (the revealed next page sits beneath the peeling corner!)
         if (isSingle) {
             const auto sp = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
             const int underPg = m_flipForward ? pToA : pFromA;
             if (underPg >= 0) MCanvasSketchbookRender::paintPage(p, aFrom, *m_doc, underPg, m_imageCache, sp, true, true);
-            else p.fillRect(aFrom, m_doc->paperColor);
+            else p.fillPath(pagePathA, m_doc->paperColor);
         } else {
             const int basePageA = m_curlSweepBtoA ? pFromA : pToA;
             const int basePageB = m_curlSweepBtoA ? pToB : pFromB;
             if (basePageA >= 0) MCanvasSketchbookRender::paintPage(p, aFrom, *m_doc, basePageA, m_imageCache, spA, true, true);
-            else p.fillRect(aFrom, m_doc->paperColor);
+            else p.fillPath(pagePathA, m_doc->paperColor);
             if (basePageB >= 0) MCanvasSketchbookRender::paintPage(p, bFrom, *m_doc, basePageB, m_imageCache, spB, true, true);
-            else p.fillRect(bFrom, m_doc->paperColor);
+            else p.fillPath(pagePathB, m_doc->paperColor);
         }
 
         const QRectF &R = m_curlPageRect;
+        const bool isSlotB = !isSingle && m_curlSweepBtoA;
+        const QPainterPath roundedPage = pageContourPath(R, isSlotB, vert);
+
         const QPointF P = m_curlPointerPos;
         const QPointF D = P - m_curlCorner;
         const qreal len = qSqrt(D.x() * D.x() + D.y() * D.y());
         if (len < 1.0) {
             if (!m_flipFrontPix.isNull()) {
+                p.save();
+                p.setClipPath(roundedPage);
                 p.drawPixmap(R.topLeft(), m_flipFrontPix);
+                p.restore();
             }
             return;
         }
@@ -1633,34 +1738,40 @@ private:
         const QPolygonF flatPoly   = clipPolygonHalfPlane(pagePoly, mid, N, true);
         const QPolygonF peeledPoly = clipPolygonHalfPlane(pagePoly, mid, N, false);
 
-        // 2. Paint still-flat remainder of the turning front page
+        // 2. Paint still-flat remainder of the turning front page (respecting exact rounded outer corners)
         if (flatPoly.size() >= 3 && !m_flipFrontPix.isNull()) {
-            p.save();
             QPainterPath flatClip;
             flatClip.addPolygon(flatPoly);
             flatClip.closeSubpath();
-            p.setClipPath(flatClip);
-            p.drawPixmap(R.topLeft(), m_flipFrontPix);
-            p.restore();
+            const QPainterPath roundedFlat = flatClip.intersected(roundedPage);
+            if (!roundedFlat.isEmpty()) {
+                p.save();
+                p.setClipPath(roundedFlat);
+                p.drawPixmap(R.topLeft(), m_flipFrontPix);
+                p.restore();
+            }
         }
 
         // 3. Soft directional cast shadow on the revealed next page right next to the crease
         if (peeledPoly.size() >= 3) {
-            p.save();
             QPainterPath peelClip;
             peelClip.addPolygon(peeledPoly);
             peelClip.closeSubpath();
-            p.setClipPath(peelClip);
-            const qreal shReach = qBound(18.0, len * 0.32, 74.0);
-            QLinearGradient revealSh(mid, mid - N * shReach);
-            revealSh.setColorAt(0.0, QColor(12, 10, 8, 118));
-            revealSh.setColorAt(0.45, QColor(12, 10, 8, 42));
-            revealSh.setColorAt(1.0, QColor(12, 10, 8, 0));
-            p.fillPath(peelClip, revealSh);
-            p.restore();
+            const QPainterPath roundedPeeled = peelClip.intersected(roundedPage);
+            if (!roundedPeeled.isEmpty()) {
+                p.save();
+                p.setClipPath(roundedPeeled);
+                const qreal shReach = qBound(16.0, len * 0.28, 64.0);
+                QLinearGradient revealSh(mid, mid - N * shReach);
+                revealSh.setColorAt(0.0, QColor(12, 10, 8, 86));
+                revealSh.setColorAt(0.45, QColor(12, 10, 8, 28));
+                revealSh.setColorAt(1.0, QColor(12, 10, 8, 0));
+                p.fillPath(roundedPeeled, revealSh);
+                p.restore();
+            }
         }
 
-        // 4. Reflect peeled polygon across crease line to form the curled paper flap!
+        // 4. Reflect peeled polygon across crease line & intersect with reflected rounded page contour!
         if (peeledPoly.size() < 3) return;
         QPolygonF flapPoly;
         flapPoly.reserve(peeledPoly.size());
@@ -1671,40 +1782,53 @@ private:
         flapPath.addPolygon(flapPoly);
         flapPath.closeSubpath();
 
-        // 4a. Soft lifted drop shadow cast by the curled flap onto the book underneath
+        const QTransform refTx = reflectionTransformAcrossLine(mid, N);
+        const QPainterPath roundedFlap = flapPath.intersected(refTx.map(roundedPage));
+        if (roundedFlap.isEmpty()) return;
+
+        // 4a. Silky 6-step feathered drop shadow cast by the curled flap onto the open book (no hard grey ribbon!)
         {
             p.save();
-            p.setClipRect(outer.adjusted(-16, -16, 16, 16));
-            const qreal liftOff = qBound(4.0, qSin(m_flipProgress * M_PI) * 18.0, 18.0);
-            QPointF shadowOff = N * (liftOff * 0.65) + QPointF(0.0, liftOff * 0.45);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.setClipPath(bookPagesClip);
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(0, 0, 0, qBound(22, qRound(qSin(m_flipProgress * M_PI) * 78.0), 78)));
-            p.drawPolygon(flapPoly.translated(shadowOff));
+            const qreal liftSin = qSin(m_flipProgress * M_PI);
+            const qreal liftOff = qBound(3.0, liftSin * 15.0, 15.0);
+            const QPointF shadowVec = N * (liftOff * 0.65) + QPointF(0.0, liftOff * 0.35);
+            const qreal strength = qBound(0.32, liftSin, 1.0);
+            constexpr int kShadowSteps = 6;
+            for (int s = kShadowSteps; s >= 1; --s) {
+                const qreal t = qreal(s) / qreal(kShadowSteps);
+                const int alpha = qMax(2, qRound(strength * (1.0 - t * 0.72) * 15.0));
+                p.setBrush(QColor(10, 8, 6, alpha));
+                p.drawPath(roundedFlap.translated(shadowVec * t));
+            }
             p.restore();
         }
 
-        // 4b. Paint the back face of the curled page with exact upright orientation!
+        // 4b. Paint the back face of the curled page with exact upright orientation & clean rounded corners!
         p.save();
-        p.setClipPath(flapPath);
+        p.setClipPath(roundedFlap);
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         p.setRenderHint(QPainter::Antialiasing, true);
+
+        // Solid paper base under the pixmap eliminates any sub-pixel transparent corner notches
+        p.fillPath(roundedFlap, m_doc->paperColor);
 
         if (!isSingle && !m_flipBackPix.isNull()) {
             // Two reflections = pure rigid rotation + translation -> 100% upright artwork on back of curled leaf!
             const QTransform srcToR = vert
                 ? QTransform(1.0, 0.0, 0.0, -1.0, R.left(), R.bottom())
                 : QTransform(-1.0, 0.0, 0.0, 1.0, R.right(), R.top());
-            const QTransform refTx = reflectionTransformAcrossLine(mid, N);
             p.save();
             p.setTransform(srcToR * refTx, true);
             p.drawPixmap(QPointF(0.0, 0.0), m_flipBackPix);
             p.restore();
         } else {
             // Single-page pad reverse side: warm translucent paper back with faint bleed-through of front page
-            p.fillPath(flapPath, m_doc->paperColor.darker(104));
+            p.fillPath(roundedFlap, m_doc->paperColor.darker(104));
             if (!m_flipFrontPix.isNull()) {
                 const QTransform srcToR(1.0, 0.0, 0.0, 1.0, R.left(), R.top());
-                const QTransform refTx = reflectionTransformAcrossLine(mid, N);
                 p.save();
                 p.setOpacity(0.18);
                 p.setTransform(srcToR * refTx, true);
@@ -1713,22 +1837,22 @@ private:
             }
         }
 
-        // 4c. Cylindrical paper-curl lighting: crease shadow -> bright curved crest -> soft outer falloff
+        // 4c. Smooth cylindrical paper-curl lighting: soft crease -> bright curved crest -> gentle falloff
         const qreal gradSpan = qMax(24.0, len * 0.55);
         QLinearGradient curlGrad(mid, mid + N * gradSpan);
-        curlGrad.setColorAt(0.00, QColor(14, 12, 10, 92));
-        curlGrad.setColorAt(0.14, QColor(255, 253, 246, 56));
-        curlGrad.setColorAt(0.38, QColor(255, 252, 244, 14));
-        curlGrad.setColorAt(1.00, QColor(14, 12, 10, 22));
-        p.fillPath(flapPath, curlGrad);
+        curlGrad.setColorAt(0.00, QColor(14, 12, 10, 68));
+        curlGrad.setColorAt(0.15, QColor(255, 253, 246, 48));
+        curlGrad.setColorAt(0.42, QColor(255, 252, 244, 12));
+        curlGrad.setColorAt(1.00, QColor(14, 12, 10, 14));
+        p.fillPath(roundedFlap, curlGrad);
         p.restore();
 
-        // 4d. Crisp tactile paper rim edge along the curled flap
+        // 4d. Delicate tactile paper rim hairline along the curled flap
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(QPen(QColor(0, 0, 0, 48), 0.9));
+        p.setPen(QPen(QColor(0, 0, 0, 26), 0.75));
         p.setBrush(Qt::NoBrush);
-        p.drawPath(flapPath);
+        p.drawPath(roundedFlap);
         p.restore();
     }
 
@@ -1794,8 +1918,8 @@ private:
 
         // Layered physical page-stack edges with exact rounded outer corners matching the pages!
         const int totalS = qMax(1, m_doc->spreadCount());
-        const int leftStack = qBound(1, (vIdx * 3) / totalS + 1, 3);
-        const int rightStack = qBound(1, ((totalS - 1 - vIdx) * 3) / totalS + 1, 3);
+        const int leftStack = (vIdx <= 0) ? 0 : qBound(1, (vIdx * 3) / totalS + 1, 3);
+        const int rightStack = (vIdx >= totalS - 1) ? 0 : qBound(1, ((totalS - 1 - vIdx) * 3) / totalS + 1, 3);
 
         if (!vert) {
             if (isSpread) {
@@ -1901,23 +2025,23 @@ private:
             if (pageA >= 0) {
                 MCanvasSketchbookRender::paintPage(p, slotA, *m_doc, pageA, m_imageCache, MCanvasSketchbookRender::SpineBottom, true, true, skipId);
             } else {
-                p.fillRect(slotA, m_doc->paperColor);
+                p.fillPath(pageContourPath(slotA, false, true), m_doc->paperColor);
             }
             if (pageB >= 0) {
                 MCanvasSketchbookRender::paintPage(p, slotB, *m_doc, pageB, m_imageCache, MCanvasSketchbookRender::SpineTop, true, true, skipId);
             } else {
-                p.fillRect(slotB, m_doc->paperColor);
+                p.fillPath(pageContourPath(slotB, true, true), m_doc->paperColor);
             }
         } else {
             if (pageA >= 0) {
                 MCanvasSketchbookRender::paintPage(p, slotA, *m_doc, pageA, m_imageCache, MCanvasSketchbookRender::SpineRight, true, true, skipId);
             } else {
-                p.fillRect(slotA, m_doc->paperColor);
+                p.fillPath(pageContourPath(slotA, false, false), m_doc->paperColor);
             }
             if (pageB >= 0) {
                 MCanvasSketchbookRender::paintPage(p, slotB, *m_doc, pageB, m_imageCache, MCanvasSketchbookRender::SpineLeft, true, true, skipId);
             } else {
-                p.fillRect(slotB, m_doc->paperColor);
+                p.fillPath(pageContourPath(slotB, true, false), m_doc->paperColor);
             }
         }
 
@@ -2014,14 +2138,25 @@ private:
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         p.setRenderHint(QPainter::Antialiasing, true);
 
-        // Clip to exact 3D trapezoid polygon and draw perspectively-warped page artwork
-        QPainterPath clipPath;
-        clipPath.addPolygon(dstQuad);
-        clipPath.closeSubpath();
+        // Clip shading to exact warped rounded page contour so outer corners never show dark triangles!
+        const qreal cornerR = (m_doc && m_doc->roundedCorners) ? qMin(lw, lh) * 0.038 : 0.0;
+        const QRectF localRect(0.0, 0.0, lw, lh);
+        QPainterPath localContour;
+        if (verticalFlip) {
+            localContour = spineIsLeftOrTop
+                ? MCanvasSketchbookRender::selectiveRoundedRect(localRect, 0.0, 0.0, cornerR, cornerR)
+                : MCanvasSketchbookRender::selectiveRoundedRect(localRect, cornerR, cornerR, 0.0, 0.0);
+        } else {
+            localContour = spineIsLeftOrTop
+                ? MCanvasSketchbookRender::selectiveRoundedRect(localRect, 0.0, cornerR, cornerR, 0.0)
+                : MCanvasSketchbookRender::selectiveRoundedRect(localRect, cornerR, 0.0, 0.0, cornerR);
+        }
+        const QPainterPath clipPath = tx.map(localContour);
 
         p.save();
+        p.setClipPath(clipPath);
         p.setTransform(tx, true);
-        p.drawPixmap(QRectF(0.0, 0.0, lw, lh), pix, QRectF(pix.rect()));
+        p.drawPixmap(localRect, pix, QRectF(pix.rect()));
         p.restore();
 
         // Realistic paper cylinder lighting: bright lifted crest + soft inner crease shadow near the spine
