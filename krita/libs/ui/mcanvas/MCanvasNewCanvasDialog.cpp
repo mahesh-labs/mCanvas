@@ -215,16 +215,7 @@ MCanvasNewCanvasDialog::MCanvasNewCanvasDialog(QWidget *parent)
     dimLayout->addLayout(presetGrid);
 
     // Custom Saved Templates section
-    auto *myTplHeaderRow = new QHBoxLayout();
-    myTplHeaderRow->setContentsMargins(0, 2, 0, 0);
-    myTplHeaderRow->addWidget(sectionHeader(tr("My Templates"), dimPage));
-    myTplHeaderRow->addStretch(1);
-    auto *inlineSaveTplBtn = new QPushButton(tr("+ Save Current"), dimPage);
-    inlineSaveTplBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
-    inlineSaveTplBtn->setToolTip(tr("Save current dimensions, color space, layers & background as a reusable template"));
-    connect(inlineSaveTplBtn, &QPushButton::clicked, this, &MCanvasNewCanvasDialog::onSaveAsTemplate);
-    myTplHeaderRow->addWidget(inlineSaveTplBtn);
-    dimLayout->addLayout(myTplHeaderRow);
+    dimLayout->addWidget(sectionHeader(tr("My Templates"), dimPage));
 
     m_customTplContainer = new QWidget(dimPage);
     auto *customTplOuter = new QVBoxLayout(m_customTplContainer);
