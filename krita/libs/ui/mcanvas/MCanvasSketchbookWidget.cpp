@@ -1042,13 +1042,41 @@ private:
         m_flipAnim->start();
     }
 
+    QPainterPath pageContourPath(const QRectF &pgRect, bool isSlotB, bool vert, qreal inset = 0.0) const
+    {
+        const QRectF r = pgRect.adjusted(inset, inset, -inset, -inset);
+        const qreal baseR = (m_doc && m_doc->roundedCorners)
+                                ? qMax(0.0, qMin(pgRect.width(), pgRect.height()) * 0.038 - inset * 0.7)
+                                : 0.0;
+        if (m_doc && m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage) {
+            if (vert) return MCanvasSketchbookRender::selectiveRoundedRect(r, 0.0, 0.0, baseR, baseR);
+            return MCanvasSketchbookRender::selectiveRoundedRect(r, 0.0, baseR, baseR, 0.0);
+        }
+        if (vert) {
+            return isSlotB
+                       ? MCanvasSketchbookRender::selectiveRoundedRect(r, 0.0, 0.0, baseR, baseR)
+                       : MCanvasSketchbookRender::selectiveRoundedRect(r, baseR, baseR, 0.0, 0.0);
+        }
+        return isSlotB
+                   ? MCanvasSketchbookRender::selectiveRoundedRect(r, 0.0, baseR, baseR, 0.0)
+                   : MCanvasSketchbookRender::selectiveRoundedRect(r, baseR, 0.0, 0.0, baseR);
+    }
+
     void paintBookShell(QPainter &p, const QRectF &outer, int vIdx) const
     {
-        const qreal r = m_doc->roundedCorners ? qMin(outer.width(), outer.height()) * 0.032 : 2.0;
+        const bool vert = m_doc->isVerticalFlip();
+        const bool isSpread = (m_doc->layoutMode == MCanvasBookLayoutMode::TwoPageSpread);
+        const qreal singleW = (isSpread && !vert) ? outer.width() * 0.5 : outer.width();
+        const qreal singleH = (isSpread && vert) ? outer.height() * 0.5 : outer.height();
+        const qreal pageR = m_doc->roundedCorners ? qMin(singleW, singleH) * 0.038 : 0.0;
+        const qreal boardR = m_doc->roundedCorners ? (pageR + 5.0) : 3.0;
+
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing, true);
 
         // Soft ambient studio desk shadow
         QPainterPath sh;
-        sh.addRoundedRect(outer.adjusted(-8, 8, 12, 18), r + 6, r + 6);
+        sh.addRoundedRect(outer.adjusted(-8, 8, 12, 18), boardR + 4.0, boardR + 4.0);
         p.fillPath(sh, QColor(0, 0, 0, 125));
 
         // Subtle peeking ribbon bookmark right under the center spine
@@ -1066,34 +1094,54 @@ private:
             p.fillPath(rib, m_doc->cover.ribbonColor);
         }
 
-        // Matte Moleskine cover board rim peeking cleanly around all 4 sides
+        // Matte Moleskine cover board rim peeking concentrically around all 4 sides
         const QRectF boardRect = outer.adjusted(-7.0, -5.0, 7.0, 5.0);
         QPainterPath boardPath;
-        boardPath.addRoundedRect(boardRect, r + 4.0, r + 4.0);
-        p.fillPath(boardPath, m_doc->cover.coverColor.darker(115));
-        p.setPen(QPen(QColor(255, 255, 255, 28), 1.0));
+        boardPath.addRoundedRect(boardRect, boardR, boardR);
+        p.fillPath(boardPath, m_doc->cover.coverColor.darker(118));
+        p.setPen(QPen(QColor(255, 255, 255, 26), 1.0));
         p.drawPath(boardPath);
 
-        // Layered physical page-stack edges on left & right (or top & bottom) proportional to remaining pages
+        // Layered physical page-stack edges with exact rounded outer corners matching the pages!
         const int totalS = qMax(1, m_doc->spreadCount());
-        const int leftStack = qBound(1, (vIdx * 4) / totalS + 1, 4);
-        const int rightStack = qBound(1, ((totalS - 1 - vIdx) * 4) / totalS + 1, 4);
-        const bool vert = m_doc->isVerticalFlip();
+        const int leftStack = qBound(1, (vIdx * 3) / totalS + 1, 3);
+        const int rightStack = qBound(1, ((totalS - 1 - vIdx) * 3) / totalS + 1, 3);
+
         if (!vert) {
-            for (int i = leftStack; i >= 1; --i) {
-                QRectF sR(outer.left() - i * 1.4, outer.top() + i * 0.4, 2.0, outer.height() - i * 0.8);
-                p.fillRect(sR, (i % 2 == 0) ? m_doc->paperColor.darker(114) : m_doc->paperColor.darker(104));
+            if (isSpread) {
+                for (int i = leftStack; i >= 1; --i) {
+                    const QRectF sR(outer.left() - i * 1.5, outer.top() + i * 0.35,
+                                    singleW + i * 1.5, outer.height() - i * 0.7);
+                    const QPainterPath sp = MCanvasSketchbookRender::selectiveRoundedRect(sR, pageR, 0.0, 0.0, pageR);
+                    const QColor c = (i % 2 == 0) ? m_doc->paperColor.darker(116) : m_doc->paperColor.darker(107);
+                    p.fillPath(sp, c);
+                    p.setPen(QPen(m_doc->paperColor.darker(132), 0.6));
+                    p.drawPath(sp);
+                }
             }
             for (int i = rightStack; i >= 1; --i) {
-                QRectF sR(outer.right() + (i - 1) * 1.4, outer.top() + i * 0.4, 2.0, outer.height() - i * 0.8);
-                p.fillRect(sR, (i % 2 == 0) ? m_doc->paperColor.darker(114) : m_doc->paperColor.darker(104));
+                const qreal sx = isSpread ? outer.center().x() : outer.left();
+                const QRectF sR(sx, outer.top() + i * 0.35,
+                                singleW + i * 1.5, outer.height() - i * 0.7);
+                const QPainterPath sp = MCanvasSketchbookRender::selectiveRoundedRect(sR, 0.0, pageR, pageR, 0.0);
+                const QColor c = (i % 2 == 0) ? m_doc->paperColor.darker(116) : m_doc->paperColor.darker(107);
+                p.fillPath(sp, c);
+                p.setPen(QPen(m_doc->paperColor.darker(132), 0.6));
+                p.drawPath(sp);
             }
         } else {
             for (int i = rightStack; i >= 1; --i) {
-                QRectF sR(outer.left() + i * 0.5, outer.bottom() + (i - 1) * 1.4, outer.width() - i, 2.0);
-                p.fillRect(sR, (i % 2 == 0) ? m_doc->paperColor.darker(114) : m_doc->paperColor.darker(104));
+                const qreal sy = isSpread ? outer.center().y() : outer.top();
+                const QRectF sR(outer.left() + i * 0.35, sy,
+                                outer.width() - i * 0.7, singleH + i * 1.5);
+                const QPainterPath sp = MCanvasSketchbookRender::selectiveRoundedRect(sR, 0.0, 0.0, pageR, pageR);
+                const QColor c = (i % 2 == 0) ? m_doc->paperColor.darker(116) : m_doc->paperColor.darker(107);
+                p.fillPath(sp, c);
+                p.setPen(QPen(m_doc->paperColor.darker(132), 0.6));
+                p.drawPath(sp);
             }
         }
+        p.restore();
     }
 
     void paintSelectionOverlay(QPainter &p) const
@@ -1187,16 +1235,18 @@ private:
         if (drawSelection && !m_previewMode && m_doc->layoutMode == MCanvasBookLayoutMode::TwoPageSpread && !slotB.isNull()) {
             const QColor accent = MCanvasTheme::loadConfig().accentColor;
             if (m_dragMode == DragMove && m_dragHoverPage >= 0) {
-                const QRectF targetR = (m_dragHoverPage == pageA) ? slotA : (m_dragHoverPage == pageB ? slotB : QRectF());
+                const bool hoverB = (m_dragHoverPage == pageB);
+                const QRectF targetR = (m_dragHoverPage == pageA) ? slotA : (hoverB ? slotB : QRectF());
                 if (!targetR.isNull()) {
                     p.save();
+                    const QPainterPath hoverPath = pageContourPath(targetR, hoverB, vert, 2.5);
                     QColor fillC = accent;
                     fillC.setAlpha(28);
-                    p.fillRect(targetR.adjusted(3, 3, -3, -3), fillC);
+                    p.fillPath(hoverPath, fillC);
                     QPen dashPen(accent, 2.2, Qt::DashLine);
                     p.setPen(dashPen);
                     p.setBrush(Qt::NoBrush);
-                    p.drawRoundedRect(targetR.adjusted(4, 4, -4, -4), 6.0, 6.0);
+                    p.drawPath(hoverPath);
 
                     const QString badge = tr("Drop onto Page %1").arg(m_dragHoverPage + 1);
                     QFont bf(QStringLiteral("Inter"), 9, QFont::DemiBold);
@@ -1211,17 +1261,17 @@ private:
                 }
             } else {
                 const int activePg = primaryActivePageIndex();
-                const QRectF activeR = (activePg == pageA) ? slotA : (activePg == pageB ? slotB : QRectF());
+                const bool isSlotB = (activePg == pageB);
+                const QRectF activeR = (activePg == pageA) ? slotA : (isSlotB ? slotB : QRectF());
                 if (!activeR.isNull()) {
                     p.save();
                     QColor rim = accent;
                     rim.setAlpha(135);
                     p.setPen(QPen(rim, 1.8));
                     p.setBrush(Qt::NoBrush);
-                    p.drawRoundedRect(activeR.adjusted(2, 2, -2, -2), 5.0, 5.0);
+                    p.drawPath(pageContourPath(activeR, isSlotB, vert, 1.2));
 
                     // Subtle tiny pill tag on the active page's outer top corner
-                    const bool isSlotB = (activePg == pageB);
                     const QString tag = tr("Active · P%1").arg(activePg + 1);
                     QFont tf(QStringLiteral("Inter"), 8, QFont::DemiBold);
                     p.setFont(tf);
