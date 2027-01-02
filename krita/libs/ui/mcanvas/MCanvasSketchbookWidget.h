@@ -14,10 +14,12 @@ class MCanvasBookStage;
 class QFrame;
 class QGridLayout;
 class QLabel;
+class QProcess;
 class QPushButton;
 class QScrollArea;
 class QSlider;
 class QStackedWidget;
+class QTimer;
 class QToolButton;
 
 /**
@@ -64,6 +66,12 @@ private Q_SLOTS:
     void onImportMediaDialog();
     void onImportFromRecents();
     void onAddTextNote();
+    void onAddStickerMenu();
+    void onChapterTabMenu();
+    void onPageVoiceNoteMenu();
+    void onTogglePresentationMode(bool on);
+    void onCycleDeskTheme();
+    void onToggleAutoSlideshow(bool on);
     void onAddPages();
     void onTogglePreviewMode(bool preview);
     void onSwitchTopMode(int mode); // 0=Cover, 1=Pages, 2=Overview
@@ -99,8 +107,17 @@ private:
     QPushButton *m_bookModeBtn {nullptr};
     QPushButton *m_overviewModeBtn {nullptr};
     QPushButton *m_previewBtn {nullptr};
+    QPushButton *m_presentBtn {nullptr};
     QPushButton *m_soundBtn {nullptr};
     QPushButton *m_propsBtn {nullptr};
+    QPushButton *m_chaptersBtn {nullptr};
+    QFrame *m_presentBar {nullptr};
+    QPushButton *m_autoFlipBtn {nullptr};
+    QPushButton *m_deskThemeBtn {nullptr};
+    QTimer *m_slideshowTimer {nullptr};
+    QProcess *m_audioPlayerProc {nullptr};
+    bool m_presentationMode {false};
+    int m_deskTheme {0}; // 0=Obsidian, 1=Warm Wood, 2=Dark Slate, 3=Drafting Table
 
     // Center content stack: 0 = 3D Book Stage, 1 = Page Overview Grid
     QStackedWidget *m_centerStack {nullptr};
@@ -130,6 +147,7 @@ private:
     QPushButton *m_targetPageABtn {nullptr};
     QPushButton *m_targetPageBBtn {nullptr};
     QPushButton *m_paperTplBtn {nullptr};
+    QPushButton *m_voiceNoteBtn {nullptr};
     QPushButton *m_paintPageBtn {nullptr};
 };
 

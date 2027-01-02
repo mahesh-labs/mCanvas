@@ -49,6 +49,7 @@
 #include <QSlider>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QToolButton>
 #include <QTransform>
 #include <QUrl>
@@ -330,6 +331,13 @@ public:
     void setFlipSoundEnabled(bool enabled) { m_flipSoundEnabled = enabled; }
     bool flipSoundEnabled() const { return m_flipSoundEnabled; }
 
+    void setDeskTheme(int theme)
+    {
+        m_deskTheme = qBound(0, theme, 3);
+        update();
+    }
+    int deskTheme() const { return m_deskTheme; }
+
     int viewIndex() const { return m_viewIndex; } // -1=Front Cover, 0..spreadCount-1=Spreads, spreadCount=Back Cover
 
     void jumpToViewIndex(int idx, bool animate = false)
@@ -489,12 +497,33 @@ protected:
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-        // Dark studio desk backdrop with subtle warm radial vignette
+        // Studio desk lighting backdrop (0=Obsidian, 1=Warm Wood, 2=Dark Slate, 3=Drafting Table)
         QRadialGradient desk(width() * 0.5, height() * 0.46, qMax(width(), height()) * 0.72);
-        desk.setColorAt(0.0, QColor("#1D1D26"));
-        desk.setColorAt(0.65, QColor("#111116"));
-        desk.setColorAt(1.0, QColor("#0A0A0E"));
+        if (m_deskTheme == 1) {
+            desk.setColorAt(0.0, QColor("#3A2A1E"));
+            desk.setColorAt(0.65, QColor("#241911"));
+            desk.setColorAt(1.0, QColor("#140D08"));
+        } else if (m_deskTheme == 2) {
+            desk.setColorAt(0.0, QColor("#242C38"));
+            desk.setColorAt(0.65, QColor("#161C24"));
+            desk.setColorAt(1.0, QColor("#0C1016"));
+        } else if (m_deskTheme == 3) {
+            desk.setColorAt(0.0, QColor("#2B3438"));
+            desk.setColorAt(0.65, QColor("#1C2326"));
+            desk.setColorAt(1.0, QColor("#12171A"));
+        } else {
+            desk.setColorAt(0.0, QColor("#1D1D26"));
+            desk.setColorAt(0.65, QColor("#111116"));
+            desk.setColorAt(1.0, QColor("#0A0A0E"));
+        }
         p.fillRect(rect(), desk);
+
+        if (m_deskTheme == 3) {
+            // Subtle architectural drafting mat grid lines
+            p.setPen(QPen(QColor(255, 255, 255, 10), 1.0));
+            for (int x = 0; x < width(); x += 36) p.drawLine(x, 0, x, height());
+            for (int y = 0; y < height(); y += 36) p.drawLine(0, y, width(), y);
+        }
 
         if (!m_doc) return;
 
@@ -504,8 +533,57 @@ protected:
             paintFlippingTransition(p);
         } else {
             paintStaticView(p, m_viewIndex, true);
+            paintChapterRibbonTabs(p);
             paintHoverCornerPeek(p);
         }
+    }
+
+    void paintChapterRibbonTabs(QPainter &p)
+    {
+        m_chapterTabHits.clear();
+        if (!m_doc || m_viewIndex < 0 || m_viewIndex >= m_doc->spreadCount()) return;
+        const QRectF outer = bookOuterRect();
+        if (outer.isNull()) return;
+
+        // Collect all pages that have a colored chapter ribbon tab
+        struct TabInfo { int pageIdx; QString title; QColor col; };
+        QList<TabInfo> tabs;
+        for (int i = 0; i < m_doc->pages.size(); ++i) {
+            if (!m_doc->pages[i].chapterTitle.trimmed().isEmpty()) {
+                tabs.append({i, m_doc->pages[i].chapterTitle.trimmed(), m_doc->pages[i].chapterColor});
+            }
+        }
+        if (tabs.isEmpty()) return;
+
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QFont tf(QStringLiteral("Inter"), 9, QFont::DemiBold);
+        p.setFont(tf);
+
+        const qreal tabH = 26.0;
+        const qreal tabGap = 6.0;
+        const qreal startY = outer.top() + 26.0;
+        const int curActive = primaryActivePageIndex();
+
+        for (int i = 0; i < tabs.size() && i < 12; ++i) {
+            const TabInfo &t = tabs[i];
+            const int tw = qBound(48, p.fontMetrics().horizontalAdvance(t.title) + 18, 118);
+            const qreal ty = startY + i * (tabH + tabGap);
+            if (ty + tabH > outer.bottom() - 18.0) break;
+            const bool isCurrent = (m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage)
+                                       ? (t.pageIdx == curActive)
+                                       : ((t.pageIdx / 2) == m_viewIndex);
+            const QRectF r(outer.right() + 6.0, ty, isCurrent ? (tw + 6.0) : tw, tabH);
+            const QPainterPath tp = MCanvasSketchbookRender::selectiveRoundedRect(r, 0.0, 9.0, 9.0, 0.0);
+            p.fillPath(tp, isCurrent ? t.col : t.col.darker(130));
+            p.setPen(QPen(QColor(255, 255, 255, isCurrent ? 140 : 45), 1.0));
+            p.drawPath(tp);
+            p.setPen(QColor("#FFFFFF"));
+            p.drawText(r.adjusted(6, 0, -6, 0), Qt::AlignCenter,
+                       p.fontMetrics().elidedText(t.title, Qt::ElideRight, int(r.width() - 12)));
+            m_chapterTabHits.append(qMakePair(r, t.pageIdx));
+        }
+        p.restore();
     }
 
     void leaveEvent(QEvent *) override
@@ -522,6 +600,17 @@ protected:
         if (!m_doc || m_flipping) return;
         const QPointF pos = mouseLocalPos(event);
         m_hoverCornerActive = false;
+
+        // Clicking a colored chapter ribbon tab jumps straight to that chapter spread!
+        for (const auto &hit : m_chapterTabHits) {
+            if (hit.first.contains(pos)) {
+                const int targetView = (m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage)
+                                           ? hit.second
+                                           : (hit.second / 2);
+                jumpToViewIndex(targetView, true);
+                return;
+            }
+        }
 
         // Cover views: click opens/closes book cleanly
         if (m_viewIndex == -1) {
@@ -2616,6 +2705,8 @@ private:
     bool m_cornerDragArmed {false};
     bool m_cornerDragForward {true};
     bool m_flipSoundEnabled {false};
+    int m_deskTheme {0};
+    QList<QPair<QRectF, int>> m_chapterTabHits;
     QPointF m_cornerDragStart;
     QRectF m_cornerDragBookRect;
     bool m_flipForward {true};
@@ -2752,6 +2843,19 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     m_previewBtn->setCheckable(true);
     connect(m_previewBtn, &QPushButton::toggled, this, &MCanvasSketchbookWidget::onTogglePreviewMode);
     hLay->addWidget(m_previewBtn);
+
+    m_presentBtn = new QPushButton(tr("🎬 Present"), m_headerBar);
+    m_presentBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    m_presentBtn->setCheckable(true);
+    m_presentBtn->setToolTip(tr("Portfolio Cinema Mode with Desk Lighting & Auto-Flip Slideshow (Esc to exit)"));
+    connect(m_presentBtn, &QPushButton::toggled, this, &MCanvasSketchbookWidget::onTogglePresentationMode);
+    hLay->addWidget(m_presentBtn);
+
+    m_chaptersBtn = new QPushButton(tr("Chapters ▾"), m_headerBar);
+    m_chaptersBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    m_chaptersBtn->setToolTip(tr("Jump to a colored chapter tab or tag this page"));
+    connect(m_chaptersBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onChapterTabMenu);
+    hLay->addWidget(m_chaptersBtn);
 
     m_soundBtn = new QPushButton(tr("SFX"), m_headerBar);
     m_soundBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
@@ -3082,6 +3186,18 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     connect(noteBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onAddTextNote);
     ecLay->addWidget(noteBtn);
 
+    auto *stickerBtn = new QPushButton(tr("+ Sticker ▾"), m_editControlsGroup);
+    stickerBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    stickerBtn->setToolTip(tr("Add Sticky Notes, Washi Tape, Date Stamp, Palette Card, Arrow, Speech Bubble, or Paper Clip"));
+    connect(stickerBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onAddStickerMenu);
+    ecLay->addWidget(stickerBtn);
+
+    m_voiceNoteBtn = new QPushButton(tr("♪ Voice"), m_editControlsGroup);
+    m_voiceNoteBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    m_voiceNoteBtn->setToolTip(tr("Attach or play an audio voice note on this page"));
+    connect(m_voiceNoteBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onPageVoiceNoteMenu);
+    ecLay->addWidget(m_voiceNoteBtn);
+
     m_paperTplBtn = new QPushButton(tr("Paper ▾"), m_editControlsGroup);
     m_paperTplBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
     m_paperTplBtn->setToolTip(tr("Choose paper template (Dot Grid, Graph, Lined, Isometric, Storyboard, Comic)"));
@@ -3099,6 +3215,46 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     ecLay->addWidget(designCovBtn);
 
     bpLay->addWidget(m_editControlsGroup);
+
+    // Floating Cinema Presentation Mode control pill (visible only in Presentation Mode)
+    m_presentBar = new QFrame(stageHost);
+    m_presentBar->setObjectName(QStringLiteral("mcanvasHudPill"));
+    m_presentBar->setStyleSheet(QStringLiteral(
+        "QFrame#mcanvasHudPill { background: rgba(16,16,22,220); border: 1px solid rgba(255,255,255,28); border-radius: 20px; }"));
+    auto *prLay = new QHBoxLayout(m_presentBar);
+    prLay->setContentsMargins(12, 6, 12, 6);
+    prLay->setSpacing(8);
+
+    m_autoFlipBtn = new QPushButton(tr("▶ Auto-Flip (4s)"), m_presentBar);
+    m_autoFlipBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    m_autoFlipBtn->setCheckable(true);
+    connect(m_autoFlipBtn, &QPushButton::toggled, this, &MCanvasSketchbookWidget::onToggleAutoSlideshow);
+    prLay->addWidget(m_autoFlipBtn);
+
+    m_deskThemeBtn = new QPushButton(tr("Desk: Obsidian"), m_presentBar);
+    m_deskThemeBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    connect(m_deskThemeBtn, &QPushButton::clicked, this, &MCanvasSketchbookWidget::onCycleDeskTheme);
+    prLay->addWidget(m_deskThemeBtn);
+
+    auto *exitPresentBtn = new QPushButton(tr("Exit Present (Esc)"), m_presentBar);
+    exitPresentBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    connect(exitPresentBtn, &QPushButton::clicked, this, [this]() {
+        if (m_presentBtn) m_presentBtn->setChecked(false);
+        else onTogglePresentationMode(false);
+    });
+    prLay->addWidget(exitPresentBtn);
+    m_presentBar->hide();
+
+    m_slideshowTimer = new QTimer(this);
+    m_slideshowTimer->setInterval(4000);
+    connect(m_slideshowTimer, &QTimer::timeout, this, [this]() {
+        if (!m_stage || !m_presentationMode) return;
+        if (m_stage->viewIndex() < m_doc.spreadCount()) {
+            m_stage->stepForward();
+        } else {
+            m_stage->jumpToViewIndex(-1, true);
+        }
+    });
 
     m_stage->installEventFilter(this);
     m_centerStack->addWidget(stageHost);
@@ -3337,6 +3493,233 @@ void MCanvasSketchbookWidget::onAddTextNote()
     markDirty();
     onSave();
     m_stage->refreshAfterEdit();
+}
+
+void MCanvasSketchbookWidget::onAddStickerMenu()
+{
+    if (m_stage->viewIndex() < 0 || m_stage->viewIndex() >= m_doc.spreadCount()) {
+        m_stage->jumpToViewIndex(0, false);
+    }
+    const int targetPg = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
+
+    QMenu menu(this);
+    const QList<QPair<int, QString>> stamps = {
+        {0, tr("📝  Yellow Sticky Note…")},
+        {1, tr("🏷  Washi Tape Strip")},
+        {2, tr("📅  Vintage Date Stamp")},
+        {3, tr("🎨  5-Color Palette Swatch Card")},
+        {4, tr("↪  Hand-Inked Callout Arrow")},
+        {5, tr("💬  Comic Speech Bubble…")},
+        {6, tr("📎  Metallic Paper Clip")},
+    };
+    for (const auto &st : stamps) {
+        QAction *a = menu.addAction(st.second);
+        connect(a, &QAction::triggered, this, [this, targetPg, kind = st.first]() {
+            QString customTxt;
+            if (kind == 0) {
+                bool ok = false;
+                customTxt = QInputDialog::getMultiLineText(this, tr("Sticky Note"), tr("Note text:"), tr("Study Notes\n• Check silhouette"), &ok);
+                if (!ok) return;
+            } else if (kind == 5) {
+                bool ok = false;
+                customTxt = QInputDialog::getText(this, tr("Speech Bubble"), tr("Dialogue text:"), QLineEdit::Normal, tr("Great gesture!"), &ok);
+                if (!ok) return;
+            }
+            MCanvasSketchbookItem item;
+            if (MCanvasSketchbookStore::createStickerItem(m_doc, kind, customTxt, QList<QColor>(), &item)) {
+                m_doc.pages[targetPg].items.append(item);
+                m_stage->setSelectedItem(targetPg, item.id);
+                markDirty();
+                onSave();
+                m_stage->refreshAfterEdit();
+            }
+        });
+    }
+    menu.exec(QCursor::pos());
+}
+
+void MCanvasSketchbookWidget::onChapterTabMenu()
+{
+    QMenu menu(this);
+    bool hasAnyChapters = false;
+    for (int i = 0; i < m_doc.pages.size(); ++i) {
+        const QString &ct = m_doc.pages[i].chapterTitle;
+        if (ct.trimmed().isEmpty()) continue;
+        hasAnyChapters = true;
+        QAction *jumpAct = menu.addAction(tr("Jump: %1 (Page %2)").arg(ct).arg(i + 1));
+        connect(jumpAct, &QAction::triggered, this, [this, i]() {
+            if (m_centerStack->currentIndex() != 0) onSwitchTopMode(1);
+            const int v = (m_doc.layoutMode == MCanvasBookLayoutMode::SinglePage) ? i : (i / 2);
+            m_stage->jumpToViewIndex(v, true);
+        });
+    }
+    if (hasAnyChapters) menu.addSeparator();
+
+    const int targetPg = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
+    const QList<QPair<QString, QColor>> presets = {
+        {tr("Characters"),      QColor("#7C5CFF")},
+        {tr("Environments"),    QColor("#10B981")},
+        {tr("Gesture Studies"), QColor("#F59E0B")},
+        {tr("Thumbnails"),      QColor("#EC4899")},
+        {tr("Storyboard"),      QColor("#3B82F6")},
+    };
+    QMenu *setMenu = menu.addMenu(tr("Tag Page %1 as Chapter").arg(targetPg + 1));
+    for (const auto &pr : presets) {
+        QAction *a = setMenu->addAction(pr.first);
+        connect(a, &QAction::triggered, this, [this, targetPg, pr]() {
+            m_doc.pages[targetPg].chapterTitle = pr.first;
+            m_doc.pages[targetPg].chapterColor = pr.second;
+            markDirty();
+            onSave();
+            m_stage->update();
+        });
+    }
+    setMenu->addSeparator();
+    QAction *customAct = setMenu->addAction(tr("Custom Chapter Name & Color…"));
+    connect(customAct, &QAction::triggered, this, [this, targetPg]() {
+        bool ok = false;
+        const QString name = QInputDialog::getText(
+            this, tr("Chapter Ribbon Tab"), tr("Chapter Title:"), QLineEdit::Normal,
+            m_doc.pages[targetPg].chapterTitle, &ok).trimmed().left(20);
+        if (!ok || name.isEmpty()) return;
+        const QColor col = QColorDialog::getColor(m_doc.pages[targetPg].chapterColor, this, tr("Chapter Ribbon Color"));
+        m_doc.pages[targetPg].chapterTitle = name;
+        if (col.isValid()) m_doc.pages[targetPg].chapterColor = col;
+        markDirty();
+        onSave();
+        m_stage->update();
+    });
+
+    if (!m_doc.pages[targetPg].chapterTitle.isEmpty()) {
+        QAction *clrAct = menu.addAction(tr("Remove Chapter Tab from Page %1").arg(targetPg + 1));
+        connect(clrAct, &QAction::triggered, this, [this, targetPg]() {
+            m_doc.pages[targetPg].chapterTitle.clear();
+            markDirty();
+            onSave();
+            m_stage->update();
+        });
+    }
+    menu.exec(QCursor::pos());
+}
+
+void MCanvasSketchbookWidget::onPageVoiceNoteMenu()
+{
+    const int targetPg = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
+    MCanvasSketchbookPage &pg = m_doc.pages[targetPg];
+
+    QMenu menu(this);
+    if (!pg.audioRelPath.isEmpty()) {
+        const bool isPlaying = (m_audioPlayerProc && m_audioPlayerProc->state() != QProcess::NotRunning);
+        QAction *playAct = menu.addAction(isPlaying ? tr("■ Stop Playing \"%1\"").arg(pg.audioLabel)
+                                                    : tr("▶ Play Voice Note: %1").arg(pg.audioLabel));
+        connect(playAct, &QAction::triggered, this, [this, targetPg, isPlaying]() {
+            if (m_audioPlayerProc) {
+                m_audioPlayerProc->kill();
+                m_audioPlayerProc->deleteLater();
+                m_audioPlayerProc = nullptr;
+            }
+            if (isPlaying) return;
+            const QString abs = m_doc.assetAbsolutePath(m_doc.pages[targetPg].audioRelPath);
+            if (abs.isEmpty() || !QFileInfo::exists(abs)) return;
+            QString player = QStandardPaths::findExecutable(QStringLiteral("ffplay"));
+            QStringList args;
+            if (!player.isEmpty()) {
+                args = QStringList{QStringLiteral("-nodisp"), QStringLiteral("-autoexit"), QStringLiteral("-loglevel"), QStringLiteral("quiet"), abs};
+            } else {
+                player = QStandardPaths::findExecutable(QStringLiteral("paplay"));
+                if (!player.isEmpty()) args = QStringList{abs};
+            }
+            if (!player.isEmpty()) {
+                m_audioPlayerProc = new QProcess(this);
+                connect(m_audioPlayerProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                        this, [this]() {
+                            if (m_audioPlayerProc) {
+                                m_audioPlayerProc->deleteLater();
+                                m_audioPlayerProc = nullptr;
+                            }
+                        });
+                m_audioPlayerProc->start(player, args);
+            } else {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(abs));
+            }
+        });
+        menu.addSeparator();
+    }
+
+    QAction *attachAct = menu.addAction(tr("Attach Voice Memo / Audio File…"));
+    connect(attachAct, &QAction::triggered, this, [this, targetPg]() {
+        const QString src = QFileDialog::getOpenFileName(
+            this, tr("Attach Page Voice Note"),
+            QStandardPaths::writableLocation(QStandardPaths::MusicLocation),
+            tr("Audio Files (*.mp3 *.wav *.ogg *.m4a *.flac)"));
+        if (src.isEmpty()) return;
+        QString rel;
+        if (MCanvasSketchbookStore::importAudioIntoBundle(m_doc, src, &rel)) {
+            m_doc.pages[targetPg].audioRelPath = rel;
+            m_doc.pages[targetPg].audioLabel = QFileInfo(src).completeBaseName();
+            markDirty();
+            onSave();
+            updateTopAndBottomBars();
+            MCanvasNotificationManager::instance()->notify(
+                tr("Voice Note Attached"), tr("Attached \"%1\" to Page %2.").arg(m_doc.pages[targetPg].audioLabel).arg(targetPg + 1),
+                MCanvasNoticeKind::Success);
+        }
+    });
+
+    if (!pg.audioRelPath.isEmpty()) {
+        QAction *rmAct = menu.addAction(tr("Remove Voice Note from Page %1").arg(targetPg + 1));
+        connect(rmAct, &QAction::triggered, this, [this, targetPg]() {
+            m_doc.pages[targetPg].audioRelPath.clear();
+            m_doc.pages[targetPg].audioLabel.clear();
+            markDirty();
+            onSave();
+            updateTopAndBottomBars();
+        });
+    }
+    menu.exec(QCursor::pos());
+}
+
+void MCanvasSketchbookWidget::onTogglePresentationMode(bool on)
+{
+    m_presentationMode = on;
+    if (m_headerBar) m_headerBar->setVisible(!on);
+    if (m_bottomPill) m_bottomPill->setVisible(!on);
+    if (m_itemBar && on) m_itemBar->hide();
+    if (m_presentBar) {
+        m_presentBar->setVisible(on);
+        if (on && m_presentBar->parentWidget()) {
+            m_presentBar->adjustSize();
+            const int x = (m_presentBar->parentWidget()->width() - m_presentBar->width()) / 2;
+            const int y = m_presentBar->parentWidget()->height() - m_presentBar->height() - 18;
+            m_presentBar->move(qMax(12, x), qMax(12, y));
+            m_presentBar->raise();
+        }
+    }
+    if (m_stage) m_stage->setPreviewMode(on || m_previewMode);
+    if (!on && m_slideshowTimer) {
+        m_slideshowTimer->stop();
+        if (m_autoFlipBtn) m_autoFlipBtn->setChecked(false);
+    }
+}
+
+void MCanvasSketchbookWidget::onCycleDeskTheme()
+{
+    m_deskTheme = (m_deskTheme + 1) % 4;
+    if (m_stage) m_stage->setDeskTheme(m_deskTheme);
+    static const char *kNames[4] = {"Desk: Obsidian", "Desk: Warm Wood", "Desk: Dark Slate", "Desk: Drafting Table"};
+    if (m_deskThemeBtn) m_deskThemeBtn->setText(tr(kNames[m_deskTheme]));
+}
+
+void MCanvasSketchbookWidget::onToggleAutoSlideshow(bool on)
+{
+    if (!m_slideshowTimer) return;
+    if (on) {
+        m_slideshowTimer->start();
+        if (m_autoFlipBtn) m_autoFlipBtn->setText(tr("⏸ Auto-Flip ON"));
+    } else {
+        m_slideshowTimer->stop();
+        if (m_autoFlipBtn) m_autoFlipBtn->setText(tr("▶ Auto-Flip (4s)"));
+    }
 }
 
 void MCanvasSketchbookWidget::onAddPages()
@@ -3896,18 +4279,31 @@ void MCanvasSketchbookWidget::updateTopAndBottomBars()
         }
     }
 
+    if (m_voiceNoteBtn && !m_doc.pages.isEmpty()) {
+        const int curPg = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
+        const bool hasAudio = !m_doc.pages[curPg].audioRelPath.isEmpty();
+        m_voiceNoteBtn->setText(hasAudio ? tr("▶ ♪ Voice") : tr("♪ Voice"));
+    }
+
     if (m_centerStack->currentIndex() == 0) {
         m_coverModeBtn->setChecked(vIdx == -1 || vIdx >= totalS);
         m_bookModeBtn->setChecked(vIdx >= 0 && vIdx < totalS);
         m_overviewModeBtn->setChecked(false);
     }
 
-    if (m_bottomPill && m_stage) {
+    if (m_bottomPill && m_stage && !m_presentationMode) {
         m_bottomPill->adjustSize();
         m_bottomPill->move(qMax(12, (m_stage->width() - m_bottomPill->width()) / 2),
                            qMax(12, m_stage->height() - m_bottomPill->height() - 16));
         m_bottomPill->show();
         m_bottomPill->raise();
+    }
+    if (m_presentBar && m_stage && m_presentationMode) {
+        m_presentBar->adjustSize();
+        m_presentBar->move(qMax(12, (m_stage->width() - m_presentBar->width()) / 2),
+                           qMax(12, m_stage->height() - m_presentBar->height() - 16));
+        m_presentBar->show();
+        m_presentBar->raise();
     }
 }
 
@@ -4010,6 +4406,11 @@ void MCanvasSketchbookWidget::rebuildOverviewGrid()
 
 void MCanvasSketchbookWidget::keyPressEvent(QKeyEvent *event)
 {
+    if (event->key() == Qt::Key_Escape && m_presentationMode) {
+        if (m_presentBtn) m_presentBtn->setChecked(false);
+        else onTogglePresentationMode(false);
+        return;
+    }
     if (m_centerStack->currentIndex() == 0 && m_stage) {
         const bool reverse = (m_doc.flipDir == MCanvasBookFlipDir::LeftToRight ||
                               m_doc.flipDir == MCanvasBookFlipDir::TopToBottom);

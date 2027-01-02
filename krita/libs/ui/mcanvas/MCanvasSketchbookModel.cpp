@@ -24,6 +24,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLinearGradient>
+#include <QPainter>
+#include <QPainterPath>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QScopedPointer>
@@ -302,6 +305,14 @@ bool saveSketchbook(MCanvasSketchbookDoc &doc, QString *errorOut)
         if (!pg.paintedKraRelPath.isEmpty()) {
             po.insert(QStringLiteral("paintedKraRelPath"), pg.paintedKraRelPath);
         }
+        if (!pg.chapterTitle.isEmpty()) {
+            po.insert(QStringLiteral("chapterTitle"), pg.chapterTitle);
+            po.insert(QStringLiteral("chapterColor"), pg.chapterColor.name());
+        }
+        if (!pg.audioRelPath.isEmpty()) {
+            po.insert(QStringLiteral("audioRelPath"), pg.audioRelPath);
+            po.insert(QStringLiteral("audioLabel"), pg.audioLabel);
+        }
         QJsonArray itemsArr;
         for (const MCanvasSketchbookItem &it : pg.items) {
             itemsArr.append(itemToJson(it));
@@ -365,6 +376,11 @@ bool loadSketchbook(const QString &bundleDir, MCanvasSketchbookDoc *outDoc, QStr
         pg.showPaperGrain = po.value(QStringLiteral("showPaperGrain")).toBool(true);
         pg.paperTemplate = static_cast<MCanvasPaperTemplate>(qBound(0, po.value(QStringLiteral("paperTemplate")).toInt(0), 6));
         pg.paintedKraRelPath = po.value(QStringLiteral("paintedKraRelPath")).toString();
+        pg.chapterTitle = po.value(QStringLiteral("chapterTitle")).toString();
+        const QColor chapCol(po.value(QStringLiteral("chapterColor")).toString(QStringLiteral("#7C5CFF")));
+        if (chapCol.isValid()) pg.chapterColor = chapCol;
+        pg.audioRelPath = po.value(QStringLiteral("audioRelPath")).toString();
+        pg.audioLabel = po.value(QStringLiteral("audioLabel")).toString();
         const QJsonArray itemsArr = po.value(QStringLiteral("items")).toArray();
         for (const QJsonValue &iv : itemsArr) {
             pg.items.append(itemFromJson(iv.toObject()));
@@ -523,6 +539,230 @@ bool isAnimatedArtworkFile(const QString &filePath)
         }
     }
     return false;
+}
+
+bool createStickerItem(const MCanvasSketchbookDoc &doc,
+                       int stickerKind,
+                       const QString &customText,
+                       const QList<QColor> &swatchColors,
+                       MCanvasSketchbookItem *outItem)
+{
+    if (!outItem || doc.bundleDir.isEmpty()) return false;
+    QDir(doc.bundleDir).mkpath(QStringLiteral("assets"));
+    const QString uid = makeId();
+
+    QImage img;
+    QString origName;
+    qreal normW = 0.28;
+    qreal normH = 0.28;
+
+    if (stickerKind == 0) {
+        // Yellow Sticky Note
+        img = QImage(420, 420, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 42));
+        p.drawRoundedRect(QRectF(28, 34, 372, 366), 6, 6);
+        QLinearGradient g(20, 20, 390, 395);
+        g.setColorAt(0.0, QColor("#FFF59D"));
+        g.setColorAt(0.85, QColor("#FFEE58"));
+        g.setColorAt(1.0, QColor("#FBC02D"));
+        p.setBrush(g);
+        p.drawRoundedRect(QRectF(20, 20, 372, 366), 4, 4);
+        // Subtle top adhesive strip
+        p.fillRect(QRectF(20, 20, 372, 32), QColor(245, 224, 96, 120));
+        p.setPen(QColor("#2E2814"));
+        QFont f(QStringLiteral("Inter"));
+        f.setPixelSize(28);
+        f.setWeight(QFont::Medium);
+        p.setFont(f);
+        const QString txt = customText.trimmed().isEmpty() ? QStringLiteral("Studio Note\n• Keep values crisp") : customText.trimmed();
+        p.drawText(QRectF(42, 68, 328, 296), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, txt);
+        origName = QStringLiteral("Sticky_Note.png");
+        normW = 0.30; normH = 0.24;
+    } else if (stickerKind == 1) {
+        // Translucent Washi Tape Strip
+        img = QImage(480, 120, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath tape;
+        tape.moveTo(22, 24);
+        tape.lineTo(458, 20);
+        tape.lineTo(466, 44);
+        tape.lineTo(454, 68);
+        tape.lineTo(464, 96);
+        tape.lineTo(20, 100);
+        tape.lineTo(14, 72);
+        tape.lineTo(26, 48);
+        tape.closeSubpath();
+        p.setPen(QPen(QColor(180, 150, 110, 90), 1.5));
+        p.setBrush(QColor(232, 212, 174, 185));
+        p.drawPath(tape);
+        // Subtle diagonal pattern stripes
+        p.setClipPath(tape);
+        p.setPen(QPen(QColor(255, 255, 255, 70), 8));
+        for (int x = -60; x < 540; x += 28) {
+            p.drawLine(x, 0, x + 60, 120);
+        }
+        origName = QStringLiteral("Washi_Tape.png");
+        normW = 0.34; normH = 0.08;
+    } else if (stickerKind == 2) {
+        // Vintage Rubber Date Stamp
+        img = QImage(440, 160, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QColor ink("#B91C1C");
+        p.setPen(QPen(ink, 6.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(18, 18, 404, 124), 16, 16);
+        p.setPen(QPen(ink, 2.0));
+        p.drawRoundedRect(QRectF(28, 28, 384, 104), 10, 10);
+        QFont f(QStringLiteral("Monospace"));
+        f.setPixelSize(34);
+        f.setWeight(QFont::Bold);
+        p.setFont(f);
+        p.setPen(ink);
+        const QString stampTxt = customText.trimmed().isEmpty()
+            ? QDate::currentDate().toString(QStringLiteral("dd MMM yyyy")).toUpper()
+            : customText.trimmed().toUpper();
+        p.drawText(QRectF(30, 32, 380, 96), Qt::AlignCenter, stampTxt);
+        origName = QStringLiteral("Date_Stamp.png");
+        normW = 0.32; normH = 0.10;
+    } else if (stickerKind == 3) {
+        // 5-Color Studio Swatch Card
+        img = QImage(520, 180, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 36));
+        p.drawRoundedRect(QRectF(16, 20, 492, 146), 14, 14);
+        p.setBrush(QColor("#FAF9F6"));
+        p.setPen(QPen(QColor(0, 0, 0, 35), 2.0));
+        p.drawRoundedRect(QRectF(12, 12, 492, 146), 14, 14);
+
+        QList<QColor> cols = swatchColors;
+        if (cols.isEmpty()) {
+            cols = {QColor("#1E1E26"), QColor("#7C5CFF"), QColor("#E07A5F"), QColor("#F2CC8F"), QColor("#81B29A")};
+        }
+        const int n = qBound(1, cols.size(), 6);
+        const qreal cellW = 452.0 / qreal(n);
+        for (int i = 0; i < n; ++i) {
+            const QRectF swR(32.0 + i * cellW + 5.0, 26.0, cellW - 10.0, 88.0);
+            p.setPen(QPen(QColor(0, 0, 0, 24), 1.0));
+            p.setBrush(cols[i]);
+            p.drawRoundedRect(swR, 8, 8);
+            QFont hf(QStringLiteral("Monospace"));
+            hf.setPixelSize(13);
+            hf.setWeight(QFont::DemiBold);
+            p.setFont(hf);
+            p.setPen(QColor("#44403C"));
+            p.drawText(QRectF(swR.left() - 4, swR.bottom() + 6, swR.width() + 8, 22), Qt::AlignCenter, cols[i].name().toUpper());
+        }
+        origName = QStringLiteral("Palette_Card.png");
+        normW = 0.42; normH = 0.14;
+    } else if (stickerKind == 4) {
+        // Hand-Inked Curved Arrow
+        img = QImage(320, 200, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor("#26221E"), 9.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        QPainterPath arr;
+        arr.moveTo(32, 152);
+        arr.quadTo(140, 32, 278, 82);
+        p.drawPath(arr);
+        p.drawLine(QPointF(278, 82), QPointF(232, 48));
+        p.drawLine(QPointF(278, 82), QPointF(236, 118));
+        origName = QStringLiteral("Ink_Arrow.png");
+        normW = 0.24; normH = 0.14;
+    } else if (stickerKind == 5) {
+        // Comic Speech Bubble
+        img = QImage(460, 280, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath bub;
+        bub.addRoundedRect(QRectF(24, 20, 412, 184), 68, 68);
+        QPainterPath tail;
+        tail.moveTo(120, 198);
+        tail.lineTo(74, 260);
+        tail.lineTo(176, 202);
+        tail.closeSubpath();
+        bub = bub.united(tail);
+        p.setBrush(QColor("#FFFFFF"));
+        p.setPen(QPen(QColor("#1C1917"), 7.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPath(bub);
+        QFont f(QStringLiteral("Inter"));
+        f.setPixelSize(28);
+        f.setWeight(QFont::Bold);
+        p.setFont(f);
+        p.setPen(QColor("#1C1917"));
+        const QString txt = customText.trimmed().isEmpty() ? QStringLiteral("Great silhouette!") : customText.trimmed();
+        p.drawText(QRectF(56, 44, 348, 136), Qt::AlignCenter | Qt::TextWordWrap, txt);
+        origName = QStringLiteral("Speech_Bubble.png");
+        normW = 0.36; normH = 0.20;
+    } else {
+        // Metallic Paper Clip
+        img = QImage(160, 340, QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath clip;
+        clip.moveTo(52, 92);
+        clip.lineTo(52, 260);
+        clip.arcTo(QRectF(52, 224, 56, 72), 180, 180);
+        clip.lineTo(108, 66);
+        clip.arcTo(QRectF(36, 22, 72, 88), 0, 180);
+        clip.lineTo(36, 238);
+        clip.arcTo(QRectF(36, 212, 88, 100), 180, 180);
+        clip.lineTo(124, 118);
+        p.setPen(QPen(QColor(0, 0, 0, 55), 11.0, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(clip.translated(3, 5));
+        p.setPen(QPen(QColor("#CBD5E1"), 9.0, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(clip);
+        p.setPen(QPen(QColor("#F8FAFC"), 3.0, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(clip.translated(-1.5, -1.0));
+        origName = QStringLiteral("Paper_Clip.png");
+        normW = 0.10; normH = 0.20;
+    }
+
+    const QString rel = QStringLiteral("assets/stamp_%1.png").arg(uid);
+    if (!img.save(QDir(doc.bundleDir).filePath(rel), "PNG")) {
+        return false;
+    }
+
+    MCanvasSketchbookItem item;
+    item.id = uid;
+    item.kind = MCanvasBookMediaKind::Image;
+    item.assetRelPath = rel;
+    item.originalName = origName;
+    item.w = normW;
+    item.h = normH;
+    item.x = (1.0 - normW) * 0.5;
+    item.y = (1.0 - normH) * 0.5;
+    *outItem = item;
+    return true;
+}
+
+bool importAudioIntoBundle(const MCanvasSketchbookDoc &doc,
+                           const QString &sourceAudioPath,
+                           QString *outRelPath)
+{
+    const QFileInfo fi(sourceAudioPath);
+    if (!fi.exists() || doc.bundleDir.isEmpty()) return false;
+    QDir(doc.bundleDir).mkpath(QStringLiteral("assets"));
+    const QString ext = fi.suffix().isEmpty() ? QStringLiteral("wav") : fi.suffix().toLower();
+    const QString rel = QStringLiteral("assets/audio_%1.%2").arg(makeId(), ext);
+    const QString dst = QDir(doc.bundleDir).filePath(rel);
+    QFile::remove(dst);
+    if (!QFile::copy(sourceAudioPath, dst)) return false;
+    if (outRelPath) *outRelPath = rel;
+    return true;
 }
 
 bool importMediaIntoBundle(const MCanvasSketchbookDoc &doc,

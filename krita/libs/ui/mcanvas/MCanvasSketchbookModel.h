@@ -80,6 +80,10 @@ struct MCanvasSketchbookPage {
     bool showPaperGrain {true};
     MCanvasPaperTemplate paperTemplate {MCanvasPaperTemplate::Blank};
     QString paintedKraRelPath; // Optional live .kra file for "Paint Directly on Page"
+    QString chapterTitle;      // Optional colored chapter ribbon tab label
+    QColor chapterColor {QColor(QStringLiteral("#7C5CFF"))};
+    QString audioRelPath;      // Optional page voice memo / ambient audio clip
+    QString audioLabel;
     QList<MCanvasSketchbookItem> items;
 };
 
@@ -172,6 +176,19 @@ QImage loadArtworkOrImageFile(const QString &filePath);
 
 // Fast check whether a file is animated (.gif, video, or .kra/.krz containing animation keyframes)
 bool isAnimatedArtworkFile(const QString &filePath);
+
+// Generates a crisp transparent PNG studio sticker/stamp (0=StickyNote, 1=WashiTape, 2=DateStamp,
+// 3=PaletteCard, 4=InkArrow, 5=SpeechBubble, 6=PaperClip) inside doc.bundleDir/assets/
+bool createStickerItem(const MCanvasSketchbookDoc &doc,
+                       int stickerKind,
+                       const QString &customText,
+                       const QList<QColor> &swatchColors,
+                       MCanvasSketchbookItem *outItem);
+
+// Copies an audio voice note into doc.bundleDir/assets/ and returns its relative path
+bool importAudioIntoBundle(const MCanvasSketchbookDoc &doc,
+                           const QString &sourceAudioPath,
+                           QString *outRelPath);
 
 QString flipDirectionLabel(MCanvasBookFlipDir dir);
 QString paperTemplateLabel(MCanvasPaperTemplate tpl);
