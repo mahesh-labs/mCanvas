@@ -32,6 +32,7 @@
 #include <kis_paintop_preset.h>
 #include "KisMouseClickEater.h"
 #include <KisPlatformPluginInterfaceFactory.h>
+#include "mcanvas/MCanvasTheme.h"
 
 static const int WIDGET_MARGIN = 16;
 static const qreal BORDER_WIDTH = 3.0;
@@ -127,6 +128,10 @@ KisPopupPalette::KisPopupPalette(KisViewManager* viewManager, KisCoordinatesConv
             SLOT(slotEmitColorChanged()));
 
     connect(KisConfigNotifier::instance(), SIGNAL(configChanged()), this, SLOT(slotConfigurationChanged()));
+    connect(MCanvasTheme::Notifier::instance(), &MCanvasTheme::Notifier::styleChanged, this, [this]() {
+        slotUpdateIcons();
+        update();
+    });
     connect(m_displayRenderer,  SIGNAL(displayConfigurationChanged()), this, SLOT(slotDisplayConfigurationChanged()));
 
     m_acyclicConnector->connectForwardKoColor(m_resourceManager, SIGNAL(sigChangeFGColorSelector(KoColor)),
@@ -237,8 +242,8 @@ KisPopupPalette::KisPopupPalette(KisViewManager* viewManager, KisCoordinatesConv
     
     slotUpdateIcons();
 
-    hLayout->setSpacing(2);
-    hLayout->setContentsMargins(0, 6, 0, 0);
+    hLayout->setSpacing(6);
+    hLayout->setContentsMargins(10, 6, 10, 6);
     hLayout->addWidget(mirrorMode);
     hLayout->addWidget(canvasOnlyButton);
     hLayout->addWidget(zoomCanvasSlider);
@@ -527,6 +532,43 @@ void KisPopupPalette::slotUpdateIcons()
     m_clearColorHistoryButton->setIcon(KisIconUtils::loadIcon("reload-preset-16"));
     m_bottomBarButton->setOnOffIcons(KisIconUtils::loadIcon("arrow-up"), KisIconUtils::loadIcon("arrow-down"));
     m_dockerHudButton->setOnOffIcons(KisIconUtils::loadIcon("arrow-left"), KisIconUtils::loadIcon("arrow-right"));
+
+    // Apply cohesive mCanvas glass pill theme to the bottom bar & side brush HUD
+    const MCanvasTheme::StyleConfig st = MCanvasTheme::loadConfig();
+    const bool isLight = (st.themeMode == MCanvasTheme::StudioLight);
+    const bool isOled = (st.themeMode == MCanvasTheme::OledBlack);
+    const QColor accent = st.accentColor.isValid() ? st.accentColor : QColor(QStringLiteral("#7C5CFF"));
+    const int alpha = qBound(185, qRound(st.hudOpacityPercent * 2.42), 246);
+    const int radius = qBound(10, st.boxRadius, 22);
+    const QString bgRgba = isLight
+        ? QStringLiteral("rgba(246, 246, 250, %1)").arg(alpha)
+        : (isOled ? QStringLiteral("rgba(10, 10, 14, %1)").arg(alpha)
+                  : QStringLiteral("rgba(22, 22, 29, %1)").arg(alpha));
+    const QString borderRgba = isLight ? QStringLiteral("rgba(0, 0, 0, 26)")
+                                       : QStringLiteral("rgba(255, 255, 255, 34)");
+    const QString textCol = isLight ? QStringLiteral("#18181B") : QStringLiteral("#F2F2F7");
+    const QString hoverBg = isLight ? QStringLiteral("rgba(0, 0, 0, 14)") : QStringLiteral("rgba(255, 255, 255, 20)");
+    const QString grooveBg = isLight ? QStringLiteral("rgba(0, 0, 0, 22)") : QStringLiteral("rgba(255, 255, 255, 24)");
+
+    if (m_bottomBarWidget) {
+        m_bottomBarWidget->setObjectName(QStringLiteral("mcanvasPopupBottomBar"));
+        m_bottomBarWidget->setStyleSheet(QStringLiteral(
+            "QWidget#mcanvasPopupBottomBar { background-color: %1; border: 1px solid %2; border-radius: %3px; }"
+            "QWidget#mcanvasPopupBottomBar QPushButton, QWidget#mcanvasPopupBottomBar QToolButton {"
+            "  background-color: transparent; color: %4; border: none; border-radius: 12px; padding: 4px 8px; font-weight: 600; font-size: 11px; }"
+            "QWidget#mcanvasPopupBottomBar QPushButton:hover, QWidget#mcanvasPopupBottomBar QToolButton:hover { background-color: %5; }"
+            "QWidget#mcanvasPopupBottomBar QToolButton:checked { background-color: %6; color: #FFFFFF; }"
+            "QWidget#mcanvasPopupBottomBar QSlider::groove:horizontal { height: 4px; background: %7; border-radius: 2px; }"
+            "QWidget#mcanvasPopupBottomBar QSlider::sub-page:horizontal { background: %6; border-radius: 2px; }"
+            "QWidget#mcanvasPopupBottomBar QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: #FFFFFF; border: 2px solid %6; }")
+            .arg(bgRgba, borderRgba, QString::number(radius), textCol, hoverBg, accent.name(), grooveBg));
+    }
+    if (m_dockerHud) {
+        m_dockerHud->setObjectName(QStringLiteral("mcanvasPopupDockerHud"));
+        m_dockerHud->setStyleSheet(QStringLiteral(
+            "QWidget#mcanvasPopupDockerHud { background-color: %1; border: 1px solid %2; border-radius: %3px; color: %4; }")
+            .arg(bgRgba, borderRgba, QString::number(radius), textCol));
+    }
 }
 
 void KisPopupPalette::showHudWidget(bool visible)
@@ -565,99 +607,99 @@ void KisPopupPalette::paintEvent(QPaintEvent* e)
 {
     Q_UNUSED(e);
 
+    const MCanvasTheme::StyleConfig st = MCanvasTheme::loadConfig();
+    const bool isLight = (st.themeMode == MCanvasTheme::StudioLight);
+    const bool isOled = (st.themeMode == MCanvasTheme::OledBlack);
+    const QColor accent = st.accentColor.isValid() ? st.accentColor : QColor(QStringLiteral("#7C5CFF"));
+    const int shellAlpha = qBound(192, qRound(st.hudOpacityPercent * 2.42), 248);
+
+    const QColor shellCenter = isLight ? QColor(250, 250, 253, shellAlpha)
+                             : isOled  ? QColor(14, 14, 18, shellAlpha)
+                                       : QColor(28, 28, 37, shellAlpha);
+    const QColor shellEdge   = isLight ? QColor(238, 238, 245, shellAlpha)
+                             : isOled  ? QColor(6, 6, 9, shellAlpha)
+                                       : QColor(18, 18, 24, shellAlpha);
+    const QColor glassRim    = isLight ? QColor(0, 0, 0, 32) : QColor(255, 255, 255, 40);
+    const QColor trackCol    = isLight ? QColor(0, 0, 0, 24) : QColor(255, 255, 255, 26);
+    const QColor slotRim     = isLight ? QColor(0, 0, 0, 38) : QColor(255, 255, 255, 46);
+    const QColor emptySlotBg = isLight ? QColor(0, 0, 0, 12) : QColor(255, 255, 255, 10);
+    const QColor emptyRim    = isLight ? QColor(0, 0, 0, 20) : QColor(255, 255, 255, 20);
+    const QColor knobNeutral = isLight ? QColor("#3F3F46") : QColor("#E4E4E7");
+
     QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-    QPen pen(palette().color(QPalette::Text), BORDER_WIDTH);
-    painter.setPen(pen);
-
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform);
-
-    if (m_isOverFgBgColors) {
+    // 1. Primary & Secondary Color Swatch Ears (clean mCanvas glass rim, accent on hover)
+    {
         painter.save();
-        painter.setPen(QPen(palette().color(QPalette::Highlight), BORDER_WIDTH));
+        const QPen earPen(m_isOverFgBgColors ? accent : glassRim, m_isOverFgBgColors ? 2.2 : 1.6);
+        painter.setPen(earPen);
+
+        QPainterPath bgColor(drawFgBgColorIndicator(0));
+        painter.fillPath(bgColor, m_displayRenderer->toQColor(m_resourceManager->bgColor()));
+        painter.drawPath(bgColor);
+
+        QPainterPath fgColor(drawFgBgColorIndicator(1));
+        painter.fillPath(fgColor, m_displayRenderer->toQColor(m_colorSelector->getCurrentColor()));
+        painter.drawPath(fgColor);
+        painter.restore();
     }
-    
-    // painting background color indicator
-    QPainterPath bgColor(drawFgBgColorIndicator(0));
-    painter.fillPath(bgColor, m_displayRenderer->toQColor(m_resourceManager->bgColor()));
-    painter.drawPath(bgColor);
 
-    // painting foreground color indicator
-    QPainterPath fgColor(drawFgBgColorIndicator(1));
-    painter.fillPath(fgColor, m_displayRenderer->toQColor(m_colorSelector->getCurrentColor()));
-    painter.drawPath(fgColor);
-    
-    if (m_isOverFgBgColors) painter.restore();
-    
-
-    // create a circle background that everything else will go into
+    // 2. Main Circular mCanvas Glass Ring Backdrop
     QPainterPath backgroundContainer;
-
-    // draws the circle halfway into the border so that the border never goes past the bounds of the popup
-    QRectF circleRect(BORDER_WIDTH/2, BORDER_WIDTH/2, m_popupPaletteSize - BORDER_WIDTH, m_popupPaletteSize - BORDER_WIDTH);
+    QRectF circleRect(BORDER_WIDTH / 2, BORDER_WIDTH / 2, m_popupPaletteSize - BORDER_WIDTH, m_popupPaletteSize - BORDER_WIDTH);
     backgroundContainer.addEllipse(circleRect);
-    painter.fillPath(backgroundContainer, palette().brush(QPalette::Window));
-    painter.drawPath(backgroundContainer);
 
+    QRadialGradient shellGrad(circleRect.center(), circleRect.width() * 0.52);
+    shellGrad.setColorAt(0.0, shellCenter);
+    shellGrad.setColorAt(1.0, shellEdge);
+    painter.fillPath(backgroundContainer, shellGrad);
+
+    // Subtle crisp glass rim + inner accent hairline glow
+    painter.setPen(QPen(glassRim, 1.5));
+    painter.drawPath(backgroundContainer);
+    painter.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 34), 1.0));
+    painter.drawEllipse(circleRect.adjusted(1.5, 1.5, -1.5, -1.5));
+
+    // 3. Minimal Canvas Rotation Track & Accent Rotation Handle
     if (m_showRotationTrack) {
         painter.save();
-        QPen pen(palette().color(QPalette::Window).lighter(150), 2);
-        painter.setPen(pen);
+        QPen trackPen(trackCol, 1.4);
+        painter.setPen(trackPen);
 
-        // draw rotation snap lines
         if (m_isRotatingCanvasIndicator) {
-            for (QLineF &line: m_snapLines) {
+            for (QLineF &line : m_snapLines) {
                 painter.drawLine(line);
             }
         }
-        // create a path slightly inside the container circle. this will create a 'track' to indicate that we can rotate the canvas
-        // with the indicator
+
         QPainterPath rotationTrackPath;
         QRectF circleRect2(m_rotationTrackSize, m_rotationTrackSize,
-                        m_popupPaletteSize - m_rotationTrackSize * 2, m_popupPaletteSize - m_rotationTrackSize * 2);
-
+                           m_popupPaletteSize - m_rotationTrackSize * 2, m_popupPaletteSize - m_rotationTrackSize * 2);
         rotationTrackPath.addEllipse(circleRect2);
         painter.drawPath(rotationTrackPath);
-        
-        // create a reset canvas rotation indicator to bring the canvas back to 0 degrees
-        QRectF resetRotationIndicator = m_resetCanvasRotationIndicatorRect;
 
-        pen.setColor(m_isOverResetCanvasRotationIndicator
-            ? palette().color(QPalette::Highlight)
-            : palette().color(QPalette::Text));
-        // cover the first snap line
-        painter.setBrush(palette().brush(QPalette::Window));
-        painter.setPen(pen);
+        // Reset canvas rotation dot (0 deg)
+        QRectF resetRotationIndicator = m_resetCanvasRotationIndicatorRect;
+        painter.setBrush(shellEdge);
+        painter.setPen(QPen(m_isOverResetCanvasRotationIndicator ? accent : knobNeutral, 1.6));
         painter.drawEllipse(resetRotationIndicator);
 
-        // create the canvas rotation handle
-        // highlight if either just hovering or currently rotating
-        pen.setColor(m_isOverCanvasRotationIndicator || m_isRotatingCanvasIndicator
-            ? palette().color(QPalette::Highlight)
-            : palette().color(QPalette::Text));
-        painter.setPen(pen);
-        
-        // fill with highlight if snapping
-        painter.setBrush(m_isRotatingCanvasIndicator && m_snapRotation
-            ? palette().brush(QPalette::Highlight)
-            : palette().brush(QPalette::Text));
-        
-        // gotta update the rect, see bug 459801
-        // (note: it can't just update when it shows up because then rotating when popup palette is on the screen wouldn't make an effect)
+        // Live rotation handle dot
+        const bool rotActive = m_isOverCanvasRotationIndicator || m_isRotatingCanvasIndicator;
+        painter.setPen(QPen(rotActive ? accent.lighter(120) : accent, 1.8));
+        painter.setBrush(rotActive ? accent : knobNeutral);
         m_canvasRotationIndicatorRect = rotationIndicatorRect(m_coordinatesConverter->rotationAngle());
         painter.drawEllipse(m_canvasRotationIndicatorRect);
-
         painter.restore();
     }
-    
-    // the following things needs to be based off the center, so let's translate the painter
+
+    // Center-origin drawing for favorite brush preset slots & recent color ring
     painter.translate(m_popupPaletteSize / 2, m_popupPaletteSize / 2);
 
-    // painting favorite brushes
+    // 4. Favorite Brush Preset Circles
     QList<QImage> images(m_resourceManager->favoritePresetImages());
-    
-    // painting favorite brushes pixmap/icon
     QPainterPath presetPath;
     int presetCount = images.size();
     bool isTagEmpty = presetCount == 0;
@@ -667,96 +709,85 @@ void KisPopupPalette::paintEvent(QPaintEvent* e)
 
         if (pos < presetCount) {
             painter.setClipPath(presetPath);
-
             QRect bounds = presetPath.boundingRect().toAlignedRect();
             if (!images.at(pos).isNull()) {
-                QImage previewHighDPI = images.at(pos).scaled(bounds.size()*devicePixelRatioF() , Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+                QImage previewHighDPI = images.at(pos).scaled(bounds.size() * devicePixelRatioF(),
+                                                              Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
                 previewHighDPI.setDevicePixelRatio(devicePixelRatioF());
                 painter.drawImage(bounds.topLeft(), previewHighDPI);
             }
         } else {
-            painter.fillPath(presetPath, palette().brush(QPalette::Window));  // brush slot that has no brush in it
+            painter.fillPath(presetPath, emptySlotBg);
         }
-        // needs to be called here so that the clipping is removed
         painter.restore();
-        // if the slot is empty, stroke it slightly darker
-        QColor color = isTagEmpty || pos >= presetCount
-            ? palette().color(QPalette::Window).lighter(150)
-            : palette().color(QPalette::Text);
-        painter.setPen(QPen(color, 1));
-        painter.drawPath(presetPath);
-    }
-    if (hoveredPreset() > -1) {
-        presetPath = createPathFromPresetIndex(hoveredPreset());
-        painter.setPen(QPen(palette().color(QPalette::Highlight), BORDER_WIDTH));
+
+        const QColor rimColor = (isTagEmpty || pos >= presetCount) ? emptyRim : slotRim;
+        painter.setPen(QPen(rimColor, 1.2));
         painter.drawPath(presetPath);
     }
 
+    if (hoveredPreset() > -1) {
+        presetPath = createPathFromPresetIndex(hoveredPreset());
+        painter.setPen(QPen(accent, 2.4));
+        painter.drawPath(presetPath);
+    }
+
+    // 5. Recent Color History Donut Ring
     if (m_showColorHistory) {
-        // paint recent colors area.
         painter.setPen(Qt::NoPen);
-        const qreal rotationAngle = 360.0 / m_resourceManager->recentColorsTotal();
+        const int totalColors = m_resourceManager->recentColorsTotal();
+        const qreal rotationAngle = totalColors > 0 ? (360.0 / totalColors) : 360.0;
         const qreal rotationOffset = 180.0;
 
         painter.rotate(rotationOffset);
 
-        // there might be no recent colors at the start, so paint a placeholder
-        if (m_resourceManager->recentColorsTotal() == 0) {
-            painter.setBrush(Qt::transparent);
-
+        if (totalColors == 0) {
+            painter.setBrush(emptySlotBg);
             QPainterPath emptyRecentColorsPath(drawDonutPathFull(0, 0, m_colorHistoryInnerRadius, m_colorHistoryOuterRadius));
-            painter.setPen(QPen(palette().color(QPalette::Window).lighter(150), 2, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
+            painter.setPen(QPen(trackCol, 1.2, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
             painter.drawPath(emptyRecentColorsPath);
         } else {
-            for (int pos = 0; pos < m_resourceManager->recentColorsTotal(); pos++) {
-                QPainterPath recentColorsPath(drawDonutPathAngle(m_colorHistoryInnerRadius, m_colorHistoryOuterRadius, m_resourceManager->recentColorsTotal()));
-
-                //accessing recent color of index pos
-                painter.fillPath(recentColorsPath, m_displayRenderer->toQColor( m_resourceManager->recentColorAt(pos) ));
+            for (int pos = 0; pos < totalColors; pos++) {
+                QPainterPath recentColorsPath(drawDonutPathAngle(m_colorHistoryInnerRadius, m_colorHistoryOuterRadius, totalColors));
+                painter.fillPath(recentColorsPath, m_displayRenderer->toQColor(m_resourceManager->recentColorAt(pos)));
+                painter.setPen(QPen(shellEdge, 0.8));
                 painter.drawPath(recentColorsPath);
                 painter.rotate(rotationAngle);
             }
         }
 
-        // painting hovered color
         if (hoveredColor() > -1) {
-            painter.setPen(QPen(palette().color(QPalette::Highlight), 2, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
-
-            if (m_resourceManager->recentColorsTotal() == 1) {
+            painter.setPen(QPen(accent, 2.2, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
+            if (totalColors == 1) {
                 QPainterPath path_ColorDonut(drawDonutPathFull(0, 0, m_colorHistoryInnerRadius, m_colorHistoryOuterRadius));
                 painter.drawPath(path_ColorDonut);
-            } else {
-                painter.rotate((m_resourceManager->recentColorsTotal() + hoveredColor()) * rotationAngle);
-                QPainterPath path(drawDonutPathAngle(m_colorHistoryInnerRadius, m_colorHistoryOuterRadius, m_resourceManager->recentColorsTotal()));
+            } else if (totalColors > 1) {
+                painter.rotate((totalColors + hoveredColor()) * rotationAngle);
+                QPainterPath path(drawDonutPathAngle(m_colorHistoryInnerRadius, m_colorHistoryOuterRadius, totalColors));
                 painter.drawPath(path);
                 painter.rotate(hoveredColor() * -1 * rotationAngle);
             }
         }
 
-        // painting selected color
         if (selectedColor() > -1) {
-            painter.setPen(QPen(palette().color(QPalette::Highlight).darker(130), 2, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
-
-            if (m_resourceManager->recentColorsTotal() == 1) {
+            painter.setPen(QPen(accent.lighter(120), 2.0, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
+            if (totalColors == 1) {
                 QPainterPath path_ColorDonut(drawDonutPathFull(0, 0, m_colorHistoryInnerRadius, m_colorHistoryOuterRadius));
                 painter.drawPath(path_ColorDonut);
-            } else {
-                painter.rotate((m_resourceManager->recentColorsTotal() + selectedColor()) * rotationAngle);
-                QPainterPath path(drawDonutPathAngle(m_colorHistoryInnerRadius, m_colorHistoryOuterRadius, m_resourceManager->recentColorsTotal()));
+            } else if (totalColors > 1) {
+                painter.rotate((totalColors + selectedColor()) * rotationAngle);
+                QPainterPath path(drawDonutPathAngle(m_colorHistoryInnerRadius, m_colorHistoryOuterRadius, totalColors));
                 painter.drawPath(path);
                 painter.rotate(selectedColor() * -1 * rotationAngle);
             }
         }
     }
 
-
-    // if we are actively rotating the canvas or zooming, make the panel slightly transparent to see the canvas better
-    if(m_isRotatingCanvasIndicator || m_isZoomingCanvas) {
+    if (m_isRotatingCanvasIndicator || m_isZoomingCanvas) {
         opacityChange->setOpacity(0.4);
     } else {
         opacityChange->setOpacity(1.0);
     }
-
 }
 
 void KisPopupPalette::resizeEvent(QResizeEvent* resizeEvent) {

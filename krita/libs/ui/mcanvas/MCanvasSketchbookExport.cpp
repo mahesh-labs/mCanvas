@@ -806,6 +806,140 @@ void paintPage(QPainter &painter,
     painter.restore();
 }
 
+QImage renderPageBackgroundImage(const MCanvasSketchbookDoc &doc,
+                                 int pageIndex,
+                                 const QSize &pixelSize)
+{
+    const int w = qMax(16, pixelSize.width());
+    const int h = qMax(16, pixelSize.height());
+    QImage bg(w, h, QImage::Format_ARGB32);
+    const bool validPg = (pageIndex >= 0 && pageIndex < doc.pages.size());
+    const QColor paperCol = (validPg && doc.pages[pageIndex].useCustomBg)
+                                ? doc.pages[pageIndex].customBgColor
+                                : doc.paperColor;
+    bg.fill(paperCol);
+
+    QPainter p(&bg);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const QRectF pageRect(0.0, 0.0, w, h);
+
+    if (doc.paperGrain && (!validPg || doc.pages[pageIndex].showPaperGrain)) {
+        p.drawTiledPixmap(pageRect, paperGrainTile());
+    }
+    if (validPg) {
+        paintPaperTemplate(p, pageRect, doc.pages[pageIndex].paperTemplate, paperCol);
+    }
+    return bg;
+}
+
+QImage renderSingleItemLayerImage(const MCanvasSketchbookDoc &doc,
+                                  const MCanvasSketchbookItem &it,
+                                  const QSize &pagePixelSize,
+                                  const QImage &resolvedImg,
+                                  QPoint *outOffset)
+{
+    const int pw = qMax(16, pagePixelSize.width());
+    const int ph = qMax(16, pagePixelSize.height());
+    const QRectF itemRect(it.x * pw, it.y * ph, it.w * pw, it.h * ph);
+
+    // Extra padding for Polaroid/Washi/Gallery borders and drop shadows
+    qreal pad = 8.0;
+    qreal botExtra = 8.0;
+    if (it.kind != MCanvasBookMediaKind::TextNote) {
+        if (it.frameStyle == MCanvasItemFrameStyle::Polaroid) {
+            pad = qBound(6.0, qMin(itemRect.width(), itemRect.height()) * 0.065, 24.0) + 10.0;
+            botExtra = pad * 2.8;
+        } else if (it.frameStyle == MCanvasItemFrameStyle::CleanBorder) {
+            pad = qBound(4.0, qMin(itemRect.width(), itemRect.height()) * 0.04, 16.0) + 8.0;
+            botExtra = pad;
+        } else if (it.frameStyle == MCanvasItemFrameStyle::WashiTop ||
+                   it.frameStyle == MCanvasItemFrameStyle::WashiCorners) {
+            pad = qBound(14.0, qMin(itemRect.width(), itemRect.height()) * 0.14, 48.0);
+            botExtra = pad;
+        }
+    }
+
+    QRectF expanded = itemRect.adjusted(-pad, -pad, pad, botExtra);
+    QTransform rotTx;
+    rotTx.translate(itemRect.center().x(), itemRect.center().y());
+    rotTx.rotate(it.rotation);
+    rotTx.translate(-itemRect.center().x(), -itemRect.center().y());
+    const QRectF boundF = (qAbs(it.rotation) > 0.01) ? rotTx.mapRect(expanded) : expanded;
+    const QRect layerRect = boundF.toAlignedRect();
+
+    if (layerRect.width() < 2 || layerRect.height() < 2) {
+        if (outOffset) *outOffset = QPoint(0, 0);
+        return QImage();
+    }
+
+    QImage out(layerRect.size(), QImage::Format_ARGB32);
+    out.fill(Qt::transparent);
+
+    QPainter painter(&out);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.translate(-layerRect.topLeft());
+
+    if (qAbs(it.rotation) > 0.01) {
+        painter.translate(itemRect.center());
+        painter.rotate(it.rotation);
+        painter.translate(-itemRect.center());
+    }
+
+    // Behind-item decorative frame (opacity & Multiply are preserved natively on the KisPaintLayer!)
+    if (it.kind != MCanvasBookMediaKind::TextNote && it.frameStyle == MCanvasItemFrameStyle::Polaroid) {
+        const qreal fpad = qBound(4.0, qMin(itemRect.width(), itemRect.height()) * 0.055, 20.0);
+        const QRectF frameR = itemRect.adjusted(-fpad, -fpad, fpad, fpad * 2.7);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0, 0, 0, 48));
+        painter.drawRoundedRect(frameR.translated(3.0, 5.0), 3.0, 3.0);
+        painter.setBrush(QColor("#FAF8F4"));
+        painter.setPen(QPen(QColor(0, 0, 0, 26), 1.0));
+        painter.drawRoundedRect(frameR, 2.5, 2.5);
+    } else if (it.kind != MCanvasBookMediaKind::TextNote && it.frameStyle == MCanvasItemFrameStyle::CleanBorder) {
+        const qreal fpad = qBound(3.0, qMin(itemRect.width(), itemRect.height()) * 0.032, 12.0);
+        const QRectF frameR = itemRect.adjusted(-fpad, -fpad, fpad, fpad);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0, 0, 0, 38));
+        painter.drawRect(frameR.translated(2.5, 3.5));
+        painter.setBrush(QColor("#FFFFFF"));
+        painter.setPen(QPen(QColor(30, 28, 26, 48), 1.2));
+        painter.drawRect(frameR);
+    }
+
+    if (it.kind == MCanvasBookMediaKind::TextNote) {
+        QFont tf = coverFontForStyle(doc.cover.fontStyle,
+                                     qMax(12.0, it.fontSize * (qreal(ph) / 900.0)),
+                                     it.bold);
+        painter.setFont(tf);
+        painter.setPen(it.textColor);
+        painter.drawText(itemRect, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, it.text);
+    } else if (!resolvedImg.isNull()) {
+        painter.drawImage(itemRect, resolvedImg);
+    }
+
+    // Washi tape decorative overlays
+    if (it.kind != MCanvasBookMediaKind::TextNote && it.frameStyle == MCanvasItemFrameStyle::WashiTop) {
+        const qreal tw = qBound(32.0, itemRect.width() * 0.34, 180.0);
+        const qreal th = qBound(12.0, itemRect.height() * 0.085, 42.0);
+        const QRectF tapeR(itemRect.center().x() - tw * 0.5, itemRect.top() - th * 0.45, tw, th);
+        paintWashiStrip(painter, tapeR, -3.5, QColor(186, 170, 228, 165));
+    } else if (it.kind != MCanvasBookMediaKind::TextNote && it.frameStyle == MCanvasItemFrameStyle::WashiCorners) {
+        const qreal tw = qBound(28.0, qMin(itemRect.width(), itemRect.height()) * 0.28, 140.0);
+        const qreal th = qBound(11.0, tw * 0.28, 34.0);
+        const QRectF tlR(itemRect.left() - tw * 0.28, itemRect.top() + th * 0.15, tw, th);
+        const QRectF brR(itemRect.right() - tw * 0.72, itemRect.bottom() - th * 1.15, tw, th);
+        paintWashiStrip(painter, tlR, -38.0, QColor(225, 198, 152, 175));
+        paintWashiStrip(painter, brR, -38.0, QColor(168, 206, 190, 175));
+    }
+
+    if (outOffset) {
+        *outOffset = layerRect.topLeft();
+    }
+    return out;
+}
+
 } // namespace MCanvasSketchbookRender
 
 namespace MCanvasSketchbookExport {

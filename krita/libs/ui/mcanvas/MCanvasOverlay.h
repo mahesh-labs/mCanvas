@@ -23,6 +23,7 @@ class MCanvasGalleryWidget;
 class MCanvasPopover;
 class MCanvasRadialMenu;
 class MCanvasReferenceWidget;
+struct MCanvasSketchbookDoc;
 class MCanvasSketchbookWidget;
 class MCanvasToastHost;
 class MCanvasTouchSlider;
@@ -111,11 +112,8 @@ private Q_SLOTS:
     void applyWorkspacePreset(const QString &presetId);
     void exportSocialTimelapse();
     void openOnionSkinMenu();
-    void openSketchbookPageInStudio(const QString &kraAbsPath,
-                                    int pageIndex,
-                                    const QSize &pagePx,
-                                    qreal dpi,
-                                    const QColor &paperColor);
+    void openSketchbookPageInStudio(const MCanvasSketchbookDoc &bookDoc,
+                                    int pageIndex);
     void returnToSketchbookFromStudio();
     void syncBrushAndUndoState();
     void togglePopoverDocker(const QStringList &candidateDockerIds,

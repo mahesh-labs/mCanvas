@@ -50,11 +50,8 @@ public:
 
 Q_SIGNALS:
     void closedAndSaved();
-    void requestPaintPageInStudio(const QString &kraAbsPath,
-                                  int pageIndex,
-                                  const QSize &pagePx,
-                                  qreal dpi,
-                                  const QColor &paperColor);
+    void requestPaintPageInStudio(const MCanvasSketchbookDoc &bookDoc,
+                                  int pageIndex);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

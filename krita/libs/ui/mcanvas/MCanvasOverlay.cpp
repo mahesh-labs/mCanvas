@@ -12,6 +12,7 @@
 #include "MCanvasRadialMenu.h"
 #include "MCanvasReferenceWidget.h"
 #include "MCanvasSheets.h"
+#include "MCanvasSketchbookExport.h"
 #include "MCanvasSketchbookModel.h"
 #include "MCanvasSketchbookWidget.h"
 #include "MCanvasTheme.h"
@@ -44,6 +45,7 @@
 #include "kis_node_manager.h"
 #include "kis_onion_skin_compositor.h"
 #include "kis_paint_device.h"
+#include "kis_paint_layer.h"
 #include "kis_painter.h"
 #include "kis_processing_applicator.h"
 #include "kis_selection.h"
@@ -3013,38 +3015,147 @@ void MCanvasOverlay::exportSocialTimelapse()
     });
 }
 
-void MCanvasOverlay::openSketchbookPageInStudio(const QString &kraAbsPath,
-                                                int pageIndex,
-                                                const QSize &pagePx,
-                                                qreal dpi,
-                                                const QColor &paperColor)
+void MCanvasOverlay::openSketchbookPageInStudio(const MCanvasSketchbookDoc &bookDoc,
+                                                int pageIndex)
 {
-    if (!m_mainWindow) return;
+    if (!m_mainWindow || pageIndex < 0 || pageIndex >= bookDoc.pages.size()) return;
+    const MCanvasSketchbookPage &pg = bookDoc.pages.at(pageIndex);
+    const QString kraRel = pg.paintedKraRelPath.isEmpty()
+                               ? QStringLiteral("assets/painted_page_%1.kra").arg(pg.id)
+                               : pg.paintedKraRelPath;
+    const QString kraAbsPath = bookDoc.assetAbsolutePath(kraRel);
+    const QSize pagePx(qBound(256, bookDoc.pageWidthPx, 8000),
+                       qBound(256, bookDoc.pageHeightPx, 8000));
+    const qreal dpi = qBound(36.0, bookDoc.dpi, 1200.0);
+    const QColor paperColor = pg.useCustomBg ? pg.customBgColor : bookDoc.paperColor;
+
     m_paintingBookPageIndex = pageIndex;
     m_paintingBookKraAbsPath = kraAbsPath;
-    m_paintingBookKraRelPath = QStringLiteral("assets/") + QFileInfo(kraAbsPath).fileName();
+    m_paintingBookKraRelPath = kraRel;
 
     if (m_sketchbookWidget) {
         m_sketchbookWidget->hide();
     }
 
+    auto appendPageItemLayers = [&](KisImageSP img, const QSet<QString> &existingLayerNames) -> int {
+        if (!img || !img->root()) return 0;
+        KisNodeSP root = img->root();
+        const QString paintedSelfId = QStringLiteral("painted_%1").arg(pg.id);
+        int imported = 0;
+
+        for (int idx = 0; idx < pg.items.size(); ++idx) {
+            const MCanvasSketchbookItem &it = pg.items.at(idx);
+            if (it.id == paintedSelfId) continue;
+
+            const bool isAnim = (it.kind == MCanvasBookMediaKind::Gif || it.kind == MCanvasBookMediaKind::Video);
+            QString baseTitle;
+            if (it.kind == MCanvasBookMediaKind::TextNote) {
+                QString snippet = it.text.simplified().left(24);
+                baseTitle = snippet.isEmpty() ? tr("Note %1").arg(idx + 1) : tr("Note: %1").arg(snippet);
+            } else {
+                baseTitle = QFileInfo(it.originalName).completeBaseName();
+                if (baseTitle.isEmpty()) baseTitle = tr("Element %1").arg(idx + 1);
+            }
+            const QString layerName = isAnim
+                ? QStringLiteral("[Anim Ref] %1 [%2]").arg(baseTitle, it.id.left(6))
+                : QStringLiteral("%1 [%2]").arg(baseTitle, it.id.left(6));
+            if (existingLayerNames.contains(layerName)) continue;
+
+            QImage resolved;
+            if (it.kind != MCanvasBookMediaKind::TextNote) {
+                const QString path = !it.posterRelPath.isEmpty()
+                                         ? bookDoc.assetAbsolutePath(it.posterRelPath)
+                                         : bookDoc.assetAbsolutePath(it.assetRelPath);
+                if (!path.isEmpty()) {
+                    resolved = MCanvasSketchbookStore::loadArtworkOrImageFile(path);
+                }
+            }
+
+            QPoint offset(0, 0);
+            const QImage itemImg = MCanvasSketchbookRender::renderSingleItemLayerImage(
+                bookDoc, it, pagePx, resolved, &offset);
+            if (itemImg.isNull()) continue;
+
+            const quint8 layerOp = quint8(qBound(1, qRound(it.opacity * 255.0), 255));
+            KisPaintLayerSP layer = new KisPaintLayer(img, layerName, layerOp);
+            layer->paintDevice()->convertFromQImage(itemImg, nullptr, offset.x(), offset.y());
+            if (it.multiplyBlend && it.kind != MCanvasBookMediaKind::TextNote) {
+                layer->setCompositeOpId(COMPOSITE_MULT);
+            }
+            if (isAnim) {
+                layer->setUserLocked(true);
+            }
+            img->addNode(layer, root, root->lastChild());
+            ++imported;
+        }
+        return imported;
+    };
+
+    int importedLayerCount = 0;
+    KisNodeSP topPaintLayer;
+
     if (QFileInfo::exists(kraAbsPath)) {
         m_mainWindow->openDocument(kraAbsPath, KisMainWindow::None);
+        if (KisView *v = m_mainWindow->activeView()) {
+            if (KisImageSP img = v->image()) {
+                QSet<QString> existing;
+                if (KisNodeSP root = img->root()) {
+                    for (int i = 0; i < int(root->childCount()); ++i) {
+                        if (KisNodeSP ch = root->at(i)) existing.insert(ch->name());
+                    }
+                }
+                importedLayerCount = appendPageItemLayers(img, existing);
+                if (importedLayerCount > 0 && img->root()) {
+                    KisPaintLayerSP drawLayer = new KisPaintLayer(img, tr("Paint Layer"), OPACITY_OPAQUE_U8);
+                    img->addNode(drawLayer, img->root(), img->root()->lastChild());
+                    topPaintLayer = drawLayer;
+                }
+                img->refreshGraphAsync();
+            }
+        }
     } else {
         KisDocument *doc = KisPart::instance()->createDocument();
         const KoColorSpace *cs = KoColorSpaceRegistry::instance()->colorSpace(
             RGBAColorModelID.id(), Integer8BitsColorDepthID.id(), QString());
         KoColor bg(paperColor.isValid() ? paperColor : QColor(QStringLiteral("#F4EFE6")), cs);
-        const double resPxPerPt = qBound(36.0, dpi, 1200.0) / 72.0;
+        const double resPxPerPt = dpi / 72.0;
         doc->newImage(tr("Sketchbook Page %1").arg(pageIndex + 1),
-                      qBound(256, pagePx.width(), 8000),
-                      qBound(256, pagePx.height(), 8000),
-                      cs, bg, KisConfig::RASTER_LAYER, 2,
+                      pagePx.width(), pagePx.height(),
+                      cs, bg, KisConfig::RASTER_LAYER, 1,
                       tr("Painted directly inside mCanvas Sketchbook"),
                       resPxPerPt);
+
+        if (KisImageSP img = doc->image()) {
+            KisNodeSP root = img->root();
+            // 1. Replace default background with full-resolution Paper Background (paper color + grain + template)
+            if (root) {
+                for (int i = int(root->childCount()) - 1; i >= 0; --i) {
+                    img->removeNode(root->at(i));
+                }
+                const QImage paperImg = MCanvasSketchbookRender::renderPageBackgroundImage(bookDoc, pageIndex, pagePx);
+                KisPaintLayerSP paperLayer = new KisPaintLayer(img, tr("Paper Background"), OPACITY_OPAQUE_U8);
+                paperLayer->paintDevice()->convertFromQImage(paperImg, nullptr, 0, 0);
+                paperLayer->setUserLocked(true);
+                img->addNode(paperLayer, root, KisNodeSP());
+
+                // 2. Import EVERY current page element as its own editable layer in its exact position, scale, rotation, opacity & blend mode!
+                importedLayerCount = appendPageItemLayers(img, QSet<QString>());
+
+                // 3. Add a fresh active transparent Paint Layer right on top so user can draw immediately
+                KisPaintLayerSP drawLayer = new KisPaintLayer(img, tr("Paint Layer"), OPACITY_OPAQUE_U8);
+                img->addNode(drawLayer, root, root->lastChild());
+                topPaintLayer = drawLayer;
+                img->waitForDone();
+            }
+        }
+
         doc->saveAs(kraAbsPath, "application/x-krita", false);
         KisPart::instance()->addDocument(doc);
         m_mainWindow->addViewAndNotifyLoadingCompleted(doc);
+    }
+
+    if (topPaintLayer && m_mainWindow->viewManager() && m_mainWindow->viewManager()->nodeManager()) {
+        m_mainWindow->viewManager()->nodeManager()->slotNonUiActivatedNode(topPaintLayer);
     }
 
     if (m_returnToBookBtn) {
@@ -3055,7 +3166,11 @@ void MCanvasOverlay::openSketchbookPageInStudio(const QString &kraAbsPath,
     updateGeometry();
     MCanvasNotificationManager::instance()->notify(
         tr("Painting Sketchbook Page %1").arg(pageIndex + 1),
-        tr("Paint freely, then tap \"← Return to Sketchbook\" to update your 3D book."),
+        importedLayerCount > 0
+            ? tr("Imported %1 page %2 as editable layers. Tap \"← Return to Sketchbook\" when done.")
+                  .arg(importedLayerCount)
+                  .arg(importedLayerCount == 1 ? tr("element") : tr("elements"))
+            : tr("Paint freely, then tap \"← Return to Sketchbook\" to update your 3D book."),
         MCanvasNoticeKind::Info);
 }
 
@@ -3066,16 +3181,34 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
     removeValueCheckLayerIfPresent(false);
     QImage flattened;
     KisView *activeV = m_mainWindow->activeView();
-    if (activeV && activeV->document()) {
-        KisDocument *doc = activeV->document();
+    KisDocument *paintedDoc = activeV ? activeV->document() : nullptr;
+
+    if (paintedDoc) {
         if (!m_paintingBookKraAbsPath.isEmpty()) {
-            doc->saveAs(m_paintingBookKraAbsPath, "application/x-krita", false);
+            paintedDoc->saveAs(m_paintingBookKraAbsPath, "application/x-krita", false);
         } else {
-            doc->save(false, nullptr);
+            paintedDoc->save(false, nullptr);
         }
-        if (KisImageSP img = doc->image()) {
+        if (KisImageSP img = paintedDoc->image()) {
+            // Temporarily hide animated GIF/Video reference layers when flattening so live animations play cleanly on top!
+            QList<KisNodeSP> hiddenAnimRefs;
+            if (KisNodeSP root = img->root()) {
+                for (int i = 0; i < int(root->childCount()); ++i) {
+                    KisNodeSP ch = root->at(i);
+                    if (ch && ch->visible() && ch->name().startsWith(QStringLiteral("[Anim Ref] "))) {
+                        ch->setVisible(false);
+                        hiddenAnimRefs.append(ch);
+                    }
+                }
+            }
+            if (!hiddenAnimRefs.isEmpty()) {
+                img->refreshGraphAsync();
+            }
             img->waitForDone();
             flattened = img->convertToQImage(img->bounds(), nullptr);
+            for (KisNodeSP ch : hiddenAnimRefs) {
+                ch->setVisible(true);
+            }
         }
     }
 
@@ -3092,6 +3225,14 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
 
     closePopover();
     closeTimelineDrawer();
+
+    // Close the temporary painting view so future Paint Page sessions always load cleanly
+    if (activeV) {
+        activeV->close();
+    }
+    if (paintedDoc) {
+        KisPart::instance()->removeDocument(paintedDoc, true);
+    }
 
     if (m_sketchbookWidget && m_sketchbookWidget->hasOpenSketchbook()) {
         if (!flattened.isNull()) {

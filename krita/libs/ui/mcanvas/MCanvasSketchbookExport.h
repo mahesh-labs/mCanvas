@@ -60,6 +60,19 @@ void paintPage(QPainter &painter,
 QPainterPath selectiveRoundedRect(const QRectF &r,
                                   qreal tl, qreal tr, qreal br, qreal bl);
 
+// Renders just the paper background (paper color, grain, and template) at exact pixel resolution
+QImage renderPageBackgroundImage(const MCanvasSketchbookDoc &doc,
+                                 int pageIndex,
+                                 const QSize &pixelSize);
+
+// Renders a single sketchbook item (with exact position, scale, rotation & decorative frame)
+// into a transparent ARGB32 QImage cropped cleanly to its bounding box + returns its pixel offset.
+QImage renderSingleItemLayerImage(const MCanvasSketchbookDoc &doc,
+                                  const MCanvasSketchbookItem &it,
+                                  const QSize &pagePixelSize,
+                                  const QImage &resolvedImg,
+                                  QPoint *outOffset);
+
 } // namespace MCanvasSketchbookRender
 
 namespace MCanvasSketchbookExport {

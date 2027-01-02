@@ -6,6 +6,8 @@
 
 #include "kis_round_hud_button.h"
 
+#include "mcanvas/MCanvasTheme.h"
+
 #include <QPaintEvent>
 #include <QPainter>
 
@@ -41,17 +43,36 @@ void KisRoundHudButton::setOnOffIcons(const QIcon &on, const QIcon &off)
 
 void KisRoundHudButton::paintEvent(QPaintEvent */*event*/)
 {
-    const int borderWidth = 3;
-    const QPointF center = QRectF(rect()).center();
-    const qreal radius = 0.5 * (center.x() + center.y()) - borderWidth;
+    const MCanvasTheme::StyleConfig st = MCanvasTheme::loadConfig();
+    const bool isLight = (st.themeMode == MCanvasTheme::StudioLight);
+    const bool isOled = (st.themeMode == MCanvasTheme::OledBlack);
+    const QColor accent = st.accentColor.isValid() ? st.accentColor : QColor(QStringLiteral("#7C5CFF"));
+    const int alpha = qBound(185, qRound(st.hudOpacityPercent * 2.45), 248);
 
-    const QPen fgPen(palette().color(m_d->isHighlighted ? QPalette::Highlight : QPalette::WindowText), borderWidth);
-    const QBrush bgBrush(palette().brush(isDown() || (isCheckable() && isChecked()) ? QPalette::Mid : QPalette::Window));
+    const bool active = isDown() || (isCheckable() && isChecked());
+    QColor bgCol = isLight ? QColor(246, 246, 250, alpha)
+                 : isOled  ? QColor(12, 12, 16, alpha)
+                           : QColor(24, 24, 32, alpha);
+    if (active) {
+        bgCol = accent;
+    } else if (m_d->isHighlighted) {
+        bgCol = isLight ? QColor(232, 232, 240, 245) : QColor(38, 38, 50, 245);
+    }
+
+    const QColor borderCol = active
+        ? accent.lighter(120)
+        : (m_d->isHighlighted
+            ? accent
+            : (isLight ? QColor(0, 0, 0, 34) : QColor(255, 255, 255, 38)));
+
+    const qreal borderWidth = m_d->isHighlighted || active ? 1.8 : 1.2;
+    const QPointF center = QRectF(rect()).center();
+    const qreal radius = 0.5 * qMin(width(), height()) - 2.0;
 
     QPainter painter(this);
-    painter.setPen(fgPen);
-    painter.setBrush(bgBrush);
-    painter.setRenderHints(QPainter::Antialiasing);
+    painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    painter.setPen(QPen(borderCol, borderWidth));
+    painter.setBrush(bgCol);
 
     painter.drawEllipse(center, radius, radius);
 

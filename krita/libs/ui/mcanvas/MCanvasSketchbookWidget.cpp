@@ -29,6 +29,7 @@
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLinearGradient>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -154,6 +155,68 @@ void playPaperFlipSound()
     });
 #endif
 }
+
+// Sutherland-Hodgman clip of a convex polygon against half-plane dot(P - mid, normal) >= 0 (or <= 0)
+QPolygonF clipPolygonHalfPlane(const QPolygonF &poly,
+                               const QPointF &mid,
+                               const QPointF &normal,
+                               bool keepPositive)
+{
+    QPolygonF out;
+    const int n = poly.size();
+    if (n < 3) return out;
+    auto eval = [&](const QPointF &pt) -> qreal {
+        const qreal d = (pt.x() - mid.x()) * normal.x() + (pt.y() - mid.y()) * normal.y();
+        return keepPositive ? d : -d;
+    };
+    QPointF prev = poly.last();
+    qreal prevD = eval(prev);
+    for (int i = 0; i < n; ++i) {
+        const QPointF cur = poly[i];
+        const qreal curD = eval(cur);
+        const bool curIn = (curD >= -1e-6);
+        const bool prevIn = (prevD >= -1e-6);
+        if (curIn != prevIn) {
+            const qreal denom = prevD - curD;
+            if (qAbs(denom) > 1e-8) {
+                const qreal t = qBound(0.0, prevD / denom, 1.0);
+                out << (prev + (cur - prev) * t);
+            }
+        }
+        if (curIn) {
+            out << cur;
+        }
+        prev = cur;
+        prevD = curD;
+    }
+    return out;
+}
+
+QPointF reflectPointAcrossLine(const QPointF &pt, const QPointF &mid, const QPointF &unitNormal)
+{
+    const qreal d = (pt.x() - mid.x()) * unitNormal.x() + (pt.y() - mid.y()) * unitNormal.y();
+    return pt - 2.0 * d * unitNormal;
+}
+
+QTransform reflectionTransformAcrossLine(const QPointF &mid, const QPointF &unitNormal)
+{
+    const qreal nx = unitNormal.x();
+    const qreal ny = unitNormal.y();
+    const qreal k = 2.0 * (mid.x() * nx + mid.y() * ny);
+    return QTransform(1.0 - 2.0 * nx * nx, -2.0 * nx * ny,
+                      -2.0 * nx * ny,      1.0 - 2.0 * ny * ny,
+                      k * nx,              k * ny);
+}
+
+QPointF clampPointToRadius(const QPointF &pt, const QPointF &center, qreal maxRadius)
+{
+    const QPointF d = pt - center;
+    const qreal dist = qSqrt(d.x() * d.x() + d.y() * d.y());
+    if (dist > maxRadius && dist > 1e-6) {
+        return center + d * (maxRadius / dist);
+    }
+    return pt;
+}
 } // namespace
 
 // =============================================================================
@@ -177,6 +240,14 @@ public:
         m_flipAnim->setEasingCurve(QEasingCurve::InOutCubic);
         connect(m_flipAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
             m_flipProgress = v.toReal();
+            if (m_curlMode) {
+                const qreal u = qBound(0.0, m_flipProgress, 1.0);
+                // Smooth curved arc for the released paper corner
+                const QPointF lin = m_curlAnimStartPos + (m_curlAnimEndPos - m_curlAnimStartPos) * u;
+                const qreal arcBump = qSin(u * M_PI) * (m_curlCancelling ? 10.0 : 28.0);
+                const QPointF perp = m_doc && m_doc->isVerticalFlip() ? QPointF(arcBump, 0.0) : QPointF(0.0, -arcBump);
+                m_curlPointerPos = constrainCurlPoint(lin + perp);
+            }
             update();
         });
         connect(m_flipAnim, &QVariantAnimation::finished, this, [this]() {
@@ -186,6 +257,8 @@ public:
             }
             m_flipCancelling = false;
             m_interactiveFlip = false;
+            m_curlMode = false;
+            m_curlCancelling = false;
             m_flipProgress = 0.0;
             m_flipFrontPix = QPixmap();
             m_flipBackPix = QPixmap();
@@ -421,10 +494,22 @@ protected:
 
         if (!m_doc) return;
 
-        if (m_flipping) {
+        if (m_flipping && m_curlMode) {
+            paintPointerReactiveCurl(p);
+        } else if (m_flipping) {
             paintFlippingTransition(p);
         } else {
             paintStaticView(p, m_viewIndex, true);
+            paintHoverCornerPeek(p);
+        }
+    }
+
+    void leaveEvent(QEvent *) override
+    {
+        if (m_hoverCornerActive) {
+            m_hoverCornerActive = false;
+            setCursor(Qt::ArrowCursor);
+            update();
         }
     }
 
@@ -432,6 +517,7 @@ protected:
     {
         if (!m_doc || m_flipping) return;
         const QPointF pos = mouseLocalPos(event);
+        m_hoverCornerActive = false;
 
         // Cover views: click opens/closes book cleanly
         if (m_viewIndex == -1) {
@@ -454,7 +540,7 @@ protected:
 
         if (event->button() != Qt::LeftButton) return;
 
-        // Preview mode: grab & drag corner to smoothly curl/turn page, or quick click to flip!
+        // Preview mode: grab anywhere on a page to start a reactive pointer-following corner curl, or click to flip!
         if (m_previewMode) {
             const QRectF book = bookOuterRect();
             if (book.contains(pos)) {
@@ -469,6 +555,7 @@ protected:
                 m_cornerDragForward = goForward;
                 m_cornerDragStart = pos;
                 m_cornerDragBookRect = book;
+                setCursor(Qt::ClosedHandCursor);
             }
             return;
         }
@@ -487,6 +574,22 @@ protected:
                         m_dragPageRect = pgRect;
                         return;
                     }
+                }
+            }
+        }
+
+        // Edit mode: 1b) If user explicitly grabs the outer corner peel zone, prioritize tactile corner-curl page turning!
+        {
+            bool goFwd = true;
+            if (hitTestOuterCornerZone(pos, &goFwd)) {
+                const int target = m_viewIndex + (goFwd ? 1 : -1);
+                if (target >= -1 && target <= m_doc->spreadCount()) {
+                    m_cornerDragArmed = true;
+                    m_cornerDragForward = goFwd;
+                    m_cornerDragStart = pos;
+                    m_cornerDragBookRect = bookOuterRect();
+                    setCursor(Qt::ClosedHandCursor);
+                    return;
                 }
             }
         }
@@ -516,11 +619,11 @@ protected:
             }
         }
 
-        // Clicked empty page background -> check if user grabbed the outer 12% page edge for interactive corner-drag turn!
+        // Clicked empty page background -> also arm corner-drag if near the outer 16% edge, and set active target page!
         const QRectF book = bookOuterRect();
         if (book.contains(pos)) {
             const bool vert = m_doc->isVerticalFlip();
-            const qreal edgeZone = vert ? book.height() * 0.12 : book.width() * 0.12;
+            const qreal edgeZone = vert ? book.height() * 0.16 : book.width() * 0.16;
             const bool nearEdgeB = vert ? (pos.y() >= book.bottom() - edgeZone) : (pos.x() >= book.right() - edgeZone);
             const bool nearEdgeA = vert ? (pos.y() <= book.top() + edgeZone) : (pos.x() <= book.left() + edgeZone);
             if (nearEdgeB || nearEdgeA) {
@@ -571,41 +674,72 @@ protected:
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
-        // Interactive tactile corner-drag 3D page turning!
-        if (m_doc && (m_cornerDragArmed || m_interactiveFlip)) {
-            const QPointF pos = mouseLocalPos(event);
-            const bool vert = m_doc->isVerticalFlip();
-            const qreal rawDelta = vert ? (pos.y() - m_cornerDragStart.y()) : (pos.x() - m_cornerDragStart.x());
-            // Positive sweep aligns with turning the grabbed leaf across the spine
-            bool sweepNeg = m_cornerDragForward;
-            if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
-                m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
-                sweepNeg = !m_cornerDragForward;
-            }
-            const qreal directedDelta = sweepNeg ? -rawDelta : rawDelta;
-            const qreal span = qMax(140.0, (vert ? m_cornerDragBookRect.height() : m_cornerDragBookRect.width()) * 0.72);
+        const QPointF pos = mouseLocalPos(event);
 
-            if (!m_interactiveFlip && directedDelta > 12.0) {
+        // Live Pointer-Reactive Corner-Curl Page Turning!
+        if (m_doc && (m_cornerDragArmed || m_interactiveFlip)) {
+            const qreal moveDist = QLineF(m_cornerDragStart, pos).length();
+            if (!m_interactiveFlip && moveDist >= 4.0) {
                 const int target = m_viewIndex + (m_cornerDragForward ? 1 : -1);
-                if (target >= -1 && target <= m_doc->spreadCount()) {
-                    prepareFlipBuffers(target);
+                if (target >= -1 && target <= m_doc->spreadCount() && prepareFlipBuffers(target)) {
+                    const bool fromIsBook = (m_flipFromIndex >= 0 && m_flipFromIndex < m_doc->spreadCount());
+                    const bool toIsBook = (m_flipTargetIndex >= 0 && m_flipTargetIndex < m_doc->spreadCount());
                     m_interactiveFlip = true;
                     m_flipping = true;
                     m_flipCancelling = false;
+                    // Use true 2D pointer-tracking corner curl for all book spread/page turns!
+                    m_curlMode = (fromIsBook && toIsBook);
+                    if (m_curlMode) {
+                        setupCurlGeometryForGrab(m_cornerDragStart);
+                    }
                 }
             }
             if (m_interactiveFlip) {
-                m_flipProgress = qBound(0.02, directedDelta / span, 0.98);
+                if (m_curlMode) {
+                    // Translate grabbed corner directly by the pointer drag vector from press point
+                    const QPointF desired = m_curlCorner + (pos - m_cornerDragStart);
+                    m_curlPointerPos = constrainCurlPoint(desired);
+                    const qreal span = qMax(1.0, QLineF(m_curlCorner, m_curlTargetRest).length());
+                    const QPointF axis = (m_curlTargetRest - m_curlCorner) / span;
+                    const QPointF d = m_curlPointerPos - m_curlCorner;
+                    m_flipProgress = qBound(0.01, (d.x() * axis.x() + d.y() * axis.y()) / span, 0.99);
+                } else {
+                    const bool vert = m_doc->isVerticalFlip();
+                    const qreal rawDelta = vert ? (pos.y() - m_cornerDragStart.y()) : (pos.x() - m_cornerDragStart.x());
+                    bool sweepNeg = m_cornerDragForward;
+                    if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
+                        m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
+                        sweepNeg = !m_cornerDragForward;
+                    }
+                    const qreal directedDelta = sweepNeg ? -rawDelta : rawDelta;
+                    const qreal span = qMax(140.0, (vert ? m_cornerDragBookRect.height() : m_cornerDragBookRect.width()) * 0.72);
+                    m_flipProgress = qBound(0.02, directedDelta / span, 0.98);
+                }
                 update();
             }
             return;
+        }
+
+        // Hover cue: gently lift a tactile mini dog-ear curl when hovering near an outer page corner!
+        if (m_doc && m_dragMode == DragNone && !m_flipping &&
+            m_viewIndex >= 0 && m_viewIndex < m_doc->spreadCount()) {
+            bool goFwd = true;
+            const bool overCorner = hitTestOuterCornerZone(pos, &goFwd) &&
+                                    ((m_viewIndex + (goFwd ? 1 : -1)) >= -1) &&
+                                    ((m_viewIndex + (goFwd ? 1 : -1)) <= m_doc->spreadCount());
+            if (overCorner != m_hoverCornerActive || overCorner) {
+                m_hoverCornerActive = overCorner;
+                m_hoverCornerForward = goFwd;
+                m_hoverPos = pos;
+                setCursor(overCorner ? Qt::OpenHandCursor : Qt::ArrowCursor);
+                update();
+            }
         }
 
         if (!m_doc || m_dragMode == DragNone || m_selectedPage < 0) return;
         MCanvasSketchbookItem *it = findItem(m_selectedPage, m_selectedItemId);
         if (!it || m_dragPageRect.width() < 10.0 || m_dragPageRect.height() < 10.0) return;
 
-        const QPointF pos = mouseLocalPos(event);
         const QPointF delta = pos - m_dragStartPos;
 
         if (m_dragMode == DragMove) {
@@ -679,21 +813,35 @@ protected:
             const bool wasInteractive = m_interactiveFlip;
             const bool goFwd = m_cornerDragForward;
             m_cornerDragArmed = false;
+            setCursor(Qt::ArrowCursor);
 
             if (wasInteractive) {
-                const bool commitTurn = (m_flipProgress >= 0.26);
+                const bool commitTurn = (m_flipProgress >= 0.24);
                 m_flipCancelling = !commitTurn;
                 if (commitTurn && m_flipSoundEnabled) {
                     playPaperFlipSound();
                 }
                 m_flipAnim->stop();
-                const int remainMs = commitTurn
-                    ? qBound(140, qRound((1.0 - m_flipProgress) * 460.0), 460)
-                    : qBound(120, qRound(m_flipProgress * 380.0), 380);
-                m_flipAnim->setDuration(remainMs);
-                m_flipAnim->setStartValue(m_flipProgress);
-                m_flipAnim->setEndValue(commitTurn ? 1.0 : 0.0);
-                m_flipAnim->start();
+                if (m_curlMode) {
+                    m_curlCancelling = !commitTurn;
+                    m_curlAnimStartPos = m_curlPointerPos;
+                    m_curlAnimEndPos = commitTurn ? m_curlTargetRest : m_curlCorner;
+                    const int remainMs = commitTurn
+                        ? qBound(180, qRound((1.0 - m_flipProgress) * 440.0), 440)
+                        : qBound(140, qRound(m_flipProgress * 320.0), 320);
+                    m_flipAnim->setDuration(remainMs);
+                    m_flipAnim->setStartValue(0.0);
+                    m_flipAnim->setEndValue(1.0);
+                    m_flipAnim->start();
+                } else {
+                    const int remainMs = commitTurn
+                        ? qBound(140, qRound((1.0 - m_flipProgress) * 460.0), 460)
+                        : qBound(120, qRound(m_flipProgress * 380.0), 380);
+                    m_flipAnim->setDuration(remainMs);
+                    m_flipAnim->setStartValue(m_flipProgress);
+                    m_flipAnim->setEndValue(commitTurn ? 1.0 : 0.0);
+                    m_flipAnim->start();
+                }
             } else if (m_previewMode) {
                 // Quick click in Preview mode flips immediately!
                 if (goFwd) stepForward();
@@ -1231,6 +1379,7 @@ private:
         m_flipping = true;
         m_flipCancelling = false;
         m_interactiveFlip = false;
+        m_curlMode = false;
         if (m_flipSoundEnabled) {
             playPaperFlipSound();
         }
@@ -1239,6 +1388,348 @@ private:
         m_flipAnim->setStartValue(0.0);
         m_flipAnim->setEndValue(1.0);
         m_flipAnim->start();
+    }
+
+    // Detects whether pos is inside a tactile outer page corner peel zone (all 4 corners of the open book)
+    bool hitTestOuterCornerZone(const QPointF &pos, bool *outGoForward) const
+    {
+        if (!m_doc || m_viewIndex < 0 || m_viewIndex >= m_doc->spreadCount()) return false;
+        const QRectF book = bookOuterRect();
+        if (!book.contains(pos)) return false;
+        const bool vert = m_doc->isVerticalFlip();
+        const qreal cornerW = qBound(42.0, book.width() * 0.14, 110.0);
+        const qreal cornerH = qBound(42.0, book.height() * 0.22, 130.0);
+
+        bool nearB = false;
+        bool nearA = false;
+        if (vert) {
+            const bool nearSide = (pos.x() <= book.left() + cornerW) || (pos.x() >= book.right() - cornerW);
+            nearB = nearSide && (pos.y() >= book.bottom() - cornerH);
+            nearA = nearSide && (pos.y() <= book.top() + cornerH);
+        } else {
+            const bool nearVert = (pos.y() <= book.top() + cornerH) || (pos.y() >= book.bottom() - cornerH);
+            nearB = nearVert && (pos.x() >= book.right() - cornerW);
+            nearA = nearVert && (pos.x() <= book.left() + cornerW);
+        }
+        if (!nearB && !nearA) return false;
+
+        bool goForward = nearB;
+        if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
+            m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
+            goForward = !goForward;
+        }
+        if (outGoForward) *outGoForward = goForward;
+        return true;
+    }
+
+    void setupCurlGeometryForGrab(const QPointF &grabPos)
+    {
+        QRectF aFrom, bFrom;
+        int pA = -1, pB = -1;
+        computePageRects(m_flipFromIndex, &aFrom, &bFrom, &pA, &pB);
+        const bool vert = m_doc->isVerticalFlip();
+        const bool isSingle = (m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage) || bFrom.isNull();
+
+        bool sweepBtoA = m_flipForward;
+        if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
+            m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
+            sweepBtoA = !m_flipForward;
+        }
+        m_curlSweepBtoA = sweepBtoA;
+        m_curlPageRect = isSingle ? aFrom : (sweepBtoA ? bFrom : aFrom);
+        const QRectF &R = m_curlPageRect;
+
+        if (vert) {
+            const bool grabRight = (grabPos.x() >= R.center().x());
+            if (isSingle || sweepBtoA) {
+                // Bottom outer edge peeling upward around TOP spine
+                m_curlCorner = grabRight ? R.bottomRight() : R.bottomLeft();
+                m_curlHingeNear = grabRight ? R.topRight() : R.topLeft();
+                m_curlHingeFar  = grabRight ? R.topLeft() : R.topRight();
+                m_curlInwardDir = QPointF(0.0, -1.0);
+                m_curlTargetRest = isSingle
+                    ? QPointF(m_curlCorner.x(), R.top() - R.height() * 0.85)
+                    : QPointF(m_curlCorner.x(), R.top() - R.height());
+            } else {
+                // Top outer edge peeling downward around BOTTOM spine
+                m_curlCorner = grabRight ? R.topRight() : R.topLeft();
+                m_curlHingeNear = grabRight ? R.bottomRight() : R.bottomLeft();
+                m_curlHingeFar  = grabRight ? R.bottomLeft() : R.bottomRight();
+                m_curlInwardDir = QPointF(0.0, 1.0);
+                m_curlTargetRest = QPointF(m_curlCorner.x(), R.bottom() + R.height());
+            }
+        } else {
+            const bool grabBottom = (grabPos.y() >= R.center().y());
+            if (isSingle || sweepBtoA) {
+                // Right outer edge peeling leftward around LEFT spine
+                m_curlCorner = grabBottom ? R.bottomRight() : R.topRight();
+                m_curlHingeNear = grabBottom ? R.bottomLeft() : R.topLeft();
+                m_curlHingeFar  = grabBottom ? R.topLeft() : R.bottomLeft();
+                m_curlInwardDir = QPointF(-1.0, 0.0);
+                m_curlTargetRest = isSingle
+                    ? QPointF(R.left() - R.width() * 0.85, m_curlCorner.y())
+                    : QPointF(R.left() - R.width(), m_curlCorner.y());
+            } else {
+                // Left outer edge peeling rightward around RIGHT spine
+                m_curlCorner = grabBottom ? R.bottomLeft() : R.topLeft();
+                m_curlHingeNear = grabBottom ? R.bottomRight() : R.topRight();
+                m_curlHingeFar  = grabBottom ? R.topRight() : R.bottomRight();
+                m_curlInwardDir = QPointF(1.0, 0.0);
+                m_curlTargetRest = QPointF(R.right() + R.width(), m_curlCorner.y());
+            }
+        }
+
+        m_curlReachNear = qSqrt(QPointF::dotProduct(m_curlCorner - m_curlHingeNear, m_curlCorner - m_curlHingeNear));
+        m_curlReachFar  = qSqrt(QPointF::dotProduct(m_curlCorner - m_curlHingeFar,  m_curlCorner - m_curlHingeFar));
+        m_curlPointerPos = constrainCurlPoint(m_curlCorner + m_curlInwardDir * 8.0);
+    }
+
+    QPointF constrainCurlPoint(const QPointF &rawPt) const
+    {
+        QPointF p = rawPt;
+        // 1. Keep pointer on the turning side of the starting corner (no backward fold past outer edge)
+        const QPointF d = p - m_curlCorner;
+        const qreal proj = d.x() * m_curlInwardDir.x() + d.y() * m_curlInwardDir.y();
+        if (proj < 3.0) {
+            p += m_curlInwardDir * (3.0 - proj);
+        }
+        // 2. Physical paper constraint: paper attached to spine cannot stretch past near or far spine hinge!
+        p = clampPointToRadius(p, m_curlHingeNear, qMax(10.0, m_curlReachNear - 0.5));
+        p = clampPointToRadius(p, m_curlHingeFar,  qMax(10.0, m_curlReachFar - 0.5));
+        return p;
+    }
+
+    void paintHoverCornerPeek(QPainter &p) const
+    {
+        if (!m_hoverCornerActive || !m_doc || m_flipping || m_dragMode != DragNone) return;
+        QRectF aR, bR;
+        int pA = -1, pB = -1;
+        computePageRects(m_viewIndex, &aR, &bR, &pA, &pB);
+        const bool vert = m_doc->isVerticalFlip();
+        const bool isSingle = (m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage) || bR.isNull();
+
+        bool sweepBtoA = m_hoverCornerForward;
+        if (m_doc->flipDir == MCanvasBookFlipDir::LeftToRight ||
+            m_doc->flipDir == MCanvasBookFlipDir::TopToBottom) {
+            sweepBtoA = !m_hoverCornerForward;
+        }
+        const QRectF &R = isSingle ? aR : (sweepBtoA ? bR : aR);
+        if (R.isNull()) return;
+
+        // Pick closest outer corner of R to hover cursor
+        QPointF corner;
+        QPointF inward;
+        if (vert) {
+            const bool right = m_hoverPos.x() >= R.center().x();
+            if (isSingle || sweepBtoA) {
+                corner = right ? R.bottomRight() : R.bottomLeft();
+                inward = QPointF(right ? -1.0 : 1.0, -1.0);
+            } else {
+                corner = right ? R.topRight() : R.topLeft();
+                inward = QPointF(right ? -1.0 : 1.0, 1.0);
+            }
+        } else {
+            const bool bot = m_hoverPos.y() >= R.center().y();
+            if (isSingle || sweepBtoA) {
+                corner = bot ? R.bottomRight() : R.topRight();
+                inward = QPointF(-1.0, bot ? -1.0 : 1.0);
+            } else {
+                corner = bot ? R.bottomLeft() : R.topLeft();
+                inward = QPointF(1.0, bot ? -1.0 : 1.0);
+            }
+        }
+        const qreal normL = qSqrt(inward.x() * inward.x() + inward.y() * inward.y());
+        inward /= qMax(1e-6, normL);
+
+        // Closer to the corner -> gently lifts a little more (20..42px tactile dog-ear!)
+        const qreal dist = QLineF(m_hoverPos, corner).length();
+        const qreal peekLen = qBound(18.0, 46.0 - dist * 0.25, 42.0);
+        const QPointF P = corner + inward * peekLen;
+        const QPointF mid = (corner + P) * 0.5;
+        const QPointF N = inward;
+
+        QPolygonF pagePoly({R.topLeft(), R.topRight(), R.bottomRight(), R.bottomLeft()});
+        const QPolygonF peeled = clipPolygonHalfPlane(pagePoly, mid, N, false);
+        if (peeled.size() < 3) return;
+        QPolygonF flap;
+        for (const QPointF &pt : peeled) {
+            flap << reflectPointAcrossLine(pt, mid, N);
+        }
+
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing, true);
+        // Subtle revealed paper underneath with inner crease shadow
+        p.setPen(Qt::NoPen);
+        p.setBrush(m_doc->paperColor.darker(114));
+        p.drawPolygon(peeled);
+
+        QLinearGradient underSh(mid, corner);
+        underSh.setColorAt(0.0, QColor(14, 12, 10, 88));
+        underSh.setColorAt(0.75, QColor(14, 12, 10, 20));
+        underSh.setColorAt(1.0, QColor(14, 12, 10, 0));
+        p.setBrush(underSh);
+        p.drawPolygon(peeled);
+
+        // Subtle drop shadow under the lifted dog-ear
+        p.setBrush(QColor(0, 0, 0, 42));
+        p.drawPolygon(flap.translated(N * 3.0));
+
+        // Lifted dog-ear reverse paper curl with warm lighting
+        QLinearGradient flapGrad(mid, P);
+        flapGrad.setColorAt(0.0, m_doc->paperColor.darker(112));
+        flapGrad.setColorAt(0.35, m_doc->paperColor.lighter(108));
+        flapGrad.setColorAt(1.0, m_doc->paperColor.darker(104));
+        p.setBrush(flapGrad);
+        p.setPen(QPen(QColor(0, 0, 0, 44), 0.9));
+        p.drawPolygon(flap);
+        p.restore();
+    }
+
+    // True physical 2D/3D pointer-tracking corner-curl page turn renderer!
+    void paintPointerReactiveCurl(QPainter &p)
+    {
+        QRectF aFrom, bFrom, aTo, bTo;
+        int pFromA = -1, pFromB = -1, pToA = -1, pToB = -1;
+        computePageRects(m_flipFromIndex, &aFrom, &bFrom, &pFromA, &pFromB);
+        computePageRects(m_flipTargetIndex, &aTo, &bTo, &pToA, &pToB);
+
+        const bool vert = m_doc->isVerticalFlip();
+        const bool isSingle = (m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage) || bFrom.isNull();
+        const QRectF outer = isSingle ? aFrom : aFrom.united(bFrom);
+        paintBookShell(p, outer, m_flipProgress > 0.5 ? m_flipTargetIndex : m_flipFromIndex);
+
+        const auto spA = vert ? MCanvasSketchbookRender::SpineBottom : MCanvasSketchbookRender::SpineRight;
+        const auto spB = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
+
+        // 1. Paint underlying stationary spread (the revealed next page sits beneath the peeling corner!)
+        if (isSingle) {
+            const auto sp = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
+            const int underPg = m_flipForward ? pToA : pFromA;
+            if (underPg >= 0) MCanvasSketchbookRender::paintPage(p, aFrom, *m_doc, underPg, m_imageCache, sp, true, true);
+            else p.fillRect(aFrom, m_doc->paperColor);
+        } else {
+            const int basePageA = m_curlSweepBtoA ? pFromA : pToA;
+            const int basePageB = m_curlSweepBtoA ? pToB : pFromB;
+            if (basePageA >= 0) MCanvasSketchbookRender::paintPage(p, aFrom, *m_doc, basePageA, m_imageCache, spA, true, true);
+            else p.fillRect(aFrom, m_doc->paperColor);
+            if (basePageB >= 0) MCanvasSketchbookRender::paintPage(p, bFrom, *m_doc, basePageB, m_imageCache, spB, true, true);
+            else p.fillRect(bFrom, m_doc->paperColor);
+        }
+
+        const QRectF &R = m_curlPageRect;
+        const QPointF P = m_curlPointerPos;
+        const QPointF D = P - m_curlCorner;
+        const qreal len = qSqrt(D.x() * D.x() + D.y() * D.y());
+        if (len < 1.0) {
+            if (!m_flipFrontPix.isNull()) {
+                p.drawPixmap(R.topLeft(), m_flipFrontPix);
+            }
+            return;
+        }
+        const QPointF N = D / len; // unit normal from grabbed corner toward dragged pointer
+        const QPointF mid = (m_curlCorner + P) * 0.5;
+
+        const QPolygonF pagePoly({R.topLeft(), R.topRight(), R.bottomRight(), R.bottomLeft()});
+        const QPolygonF flatPoly   = clipPolygonHalfPlane(pagePoly, mid, N, true);
+        const QPolygonF peeledPoly = clipPolygonHalfPlane(pagePoly, mid, N, false);
+
+        // 2. Paint still-flat remainder of the turning front page
+        if (flatPoly.size() >= 3 && !m_flipFrontPix.isNull()) {
+            p.save();
+            QPainterPath flatClip;
+            flatClip.addPolygon(flatPoly);
+            flatClip.closeSubpath();
+            p.setClipPath(flatClip);
+            p.drawPixmap(R.topLeft(), m_flipFrontPix);
+            p.restore();
+        }
+
+        // 3. Soft directional cast shadow on the revealed next page right next to the crease
+        if (peeledPoly.size() >= 3) {
+            p.save();
+            QPainterPath peelClip;
+            peelClip.addPolygon(peeledPoly);
+            peelClip.closeSubpath();
+            p.setClipPath(peelClip);
+            const qreal shReach = qBound(18.0, len * 0.32, 74.0);
+            QLinearGradient revealSh(mid, mid - N * shReach);
+            revealSh.setColorAt(0.0, QColor(12, 10, 8, 118));
+            revealSh.setColorAt(0.45, QColor(12, 10, 8, 42));
+            revealSh.setColorAt(1.0, QColor(12, 10, 8, 0));
+            p.fillPath(peelClip, revealSh);
+            p.restore();
+        }
+
+        // 4. Reflect peeled polygon across crease line to form the curled paper flap!
+        if (peeledPoly.size() < 3) return;
+        QPolygonF flapPoly;
+        flapPoly.reserve(peeledPoly.size());
+        for (const QPointF &pt : peeledPoly) {
+            flapPoly << reflectPointAcrossLine(pt, mid, N);
+        }
+        QPainterPath flapPath;
+        flapPath.addPolygon(flapPoly);
+        flapPath.closeSubpath();
+
+        // 4a. Soft lifted drop shadow cast by the curled flap onto the book underneath
+        {
+            p.save();
+            p.setClipRect(outer.adjusted(-16, -16, 16, 16));
+            const qreal liftOff = qBound(4.0, qSin(m_flipProgress * M_PI) * 18.0, 18.0);
+            QPointF shadowOff = N * (liftOff * 0.65) + QPointF(0.0, liftOff * 0.45);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(0, 0, 0, qBound(22, qRound(qSin(m_flipProgress * M_PI) * 78.0), 78)));
+            p.drawPolygon(flapPoly.translated(shadowOff));
+            p.restore();
+        }
+
+        // 4b. Paint the back face of the curled page with exact upright orientation!
+        p.save();
+        p.setClipPath(flapPath);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        if (!isSingle && !m_flipBackPix.isNull()) {
+            // Two reflections = pure rigid rotation + translation -> 100% upright artwork on back of curled leaf!
+            const QTransform srcToR = vert
+                ? QTransform(1.0, 0.0, 0.0, -1.0, R.left(), R.bottom())
+                : QTransform(-1.0, 0.0, 0.0, 1.0, R.right(), R.top());
+            const QTransform refTx = reflectionTransformAcrossLine(mid, N);
+            p.save();
+            p.setTransform(srcToR * refTx, true);
+            p.drawPixmap(QPointF(0.0, 0.0), m_flipBackPix);
+            p.restore();
+        } else {
+            // Single-page pad reverse side: warm translucent paper back with faint bleed-through of front page
+            p.fillPath(flapPath, m_doc->paperColor.darker(104));
+            if (!m_flipFrontPix.isNull()) {
+                const QTransform srcToR(1.0, 0.0, 0.0, 1.0, R.left(), R.top());
+                const QTransform refTx = reflectionTransformAcrossLine(mid, N);
+                p.save();
+                p.setOpacity(0.18);
+                p.setTransform(srcToR * refTx, true);
+                p.drawPixmap(QPointF(0.0, 0.0), m_flipFrontPix);
+                p.restore();
+            }
+        }
+
+        // 4c. Cylindrical paper-curl lighting: crease shadow -> bright curved crest -> soft outer falloff
+        const qreal gradSpan = qMax(24.0, len * 0.55);
+        QLinearGradient curlGrad(mid, mid + N * gradSpan);
+        curlGrad.setColorAt(0.00, QColor(14, 12, 10, 92));
+        curlGrad.setColorAt(0.14, QColor(255, 253, 246, 56));
+        curlGrad.setColorAt(0.38, QColor(255, 252, 244, 14));
+        curlGrad.setColorAt(1.00, QColor(14, 12, 10, 22));
+        p.fillPath(flapPath, curlGrad);
+        p.restore();
+
+        // 4d. Crisp tactile paper rim edge along the curled flap
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(0, 0, 0, 48), 0.9));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(flapPath);
+        p.restore();
     }
 
     QPainterPath pageContourPath(const QRectF &pgRect, bool isSlotB, bool vert, qreal inset = 0.0) const
@@ -1989,6 +2480,27 @@ private:
     QPointF m_cornerDragStart;
     QRectF m_cornerDragBookRect;
     bool m_flipForward {true};
+
+    // Real-time pointer-reactive 2D/3D corner-curl state
+    bool m_curlMode {false};
+    bool m_curlCancelling {false};
+    bool m_curlSweepBtoA {true};
+    QRectF m_curlPageRect;
+    QPointF m_curlCorner;
+    QPointF m_curlHingeNear;
+    QPointF m_curlHingeFar;
+    QPointF m_curlInwardDir;
+    QPointF m_curlTargetRest;
+    qreal m_curlReachNear {100.0};
+    qreal m_curlReachFar {140.0};
+    QPointF m_curlPointerPos;
+    QPointF m_curlAnimStartPos;
+    QPointF m_curlAnimEndPos;
+
+    // Hover dog-ear corner peek state
+    bool m_hoverCornerActive {false};
+    bool m_hoverCornerForward {true};
+    QPointF m_hoverPos;
     int m_flipFromIndex {0};
     int m_flipTargetIndex {0};
     qreal m_flipProgress {0.0};
@@ -2935,10 +3447,8 @@ void MCanvasSketchbookWidget::onPaintActivePage()
         pg.paintedKraRelPath = QStringLiteral("assets/painted_page_%1.kra").arg(pg.id);
     }
     QDir(m_doc.bundleDir).mkpath(QStringLiteral("assets"));
-    const QString kraAbs = m_doc.assetAbsolutePath(pg.paintedKraRelPath);
-    const QColor paperCol = pg.useCustomBg ? pg.customBgColor : m_doc.paperColor;
     onSave();
-    Q_EMIT requestPaintPageInStudio(kraAbs, pgIdx, QSize(m_doc.pageWidthPx, m_doc.pageHeightPx), m_doc.dpi, paperCol);
+    Q_EMIT requestPaintPageInStudio(m_doc, pgIdx);
 }
 
 void MCanvasSketchbookWidget::applyPaintedPageImage(int pageIndex, const QString &kraRelPath, const QImage &rendered)
@@ -2954,27 +3464,37 @@ void MCanvasSketchbookWidget::applyPaintedPageImage(int pageIndex, const QString
     rendered.save(pngAbs, "PNG");
 
     const QString paintedId = QStringLiteral("painted_%1").arg(pg.id);
-    bool updated = false;
-    for (MCanvasSketchbookItem &it : pg.items) {
-        if (it.id == paintedId) {
-            it.assetRelPath = pngRel;
-            it.x = 0.0; it.y = 0.0; it.w = 1.0; it.h = 1.0;
-            it.rotation = 0.0;
-            updated = true;
-            break;
+
+    // Static images & text notes are now live editable layers inside painted_page_<id>.kra
+    // and composited cleanly into rendered PNG (preventing double-rendering), while live
+    // animated GIFs & Videos remain active overlays on top of the painted artwork!
+    QList<MCanvasSketchbookItem> keptAnimated;
+    for (const MCanvasSketchbookItem &it : pg.items) {
+        if (it.id == paintedId) continue;
+        if (it.kind == MCanvasBookMediaKind::Gif || it.kind == MCanvasBookMediaKind::Video) {
+            keptAnimated.append(it);
+        } else {
+            m_stage->invalidateItemCache(it.id);
         }
     }
-    if (!updated) {
-        MCanvasSketchbookItem it;
-        it.id = paintedId;
-        it.kind = MCanvasBookMediaKind::Image;
-        it.assetRelPath = pngRel;
-        it.originalName = tr("Painted Page %1").arg(pageIndex + 1);
-        it.x = 0.0; it.y = 0.0; it.w = 1.0; it.h = 1.0;
-        it.rotation = 0.0;
-        it.opacity = 1.0;
-        it.multiplyBlend = false;
-        pg.items.prepend(it);
+
+    MCanvasSketchbookItem compositeItem;
+    compositeItem.id = paintedId;
+    compositeItem.kind = MCanvasBookMediaKind::Image;
+    compositeItem.assetRelPath = pngRel;
+    compositeItem.originalName = tr("Painted Page %1").arg(pageIndex + 1);
+    compositeItem.x = 0.0;
+    compositeItem.y = 0.0;
+    compositeItem.w = 1.0;
+    compositeItem.h = 1.0;
+    compositeItem.rotation = 0.0;
+    compositeItem.opacity = 1.0;
+    compositeItem.multiplyBlend = false;
+
+    pg.items.clear();
+    pg.items.append(compositeItem);
+    for (const MCanvasSketchbookItem &anim : keptAnimated) {
+        pg.items.append(anim);
     }
 
     m_stage->invalidateItemCache(paintedId);
