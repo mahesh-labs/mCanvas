@@ -80,6 +80,7 @@
 #include <QGraphicsDropShadowEffect>
 #include <QLineEdit>
 #include <QMdiArea>
+#include <QMdiSubWindow>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
@@ -3092,70 +3093,99 @@ void MCanvasOverlay::openSketchbookPageInStudio(const MCanvasSketchbookDoc &book
     };
 
     int importedLayerCount = 0;
-    KisNodeSP topPaintLayer;
 
-    if (QFileInfo::exists(kraAbsPath)) {
-        m_mainWindow->openDocument(kraAbsPath, KisMainWindow::None);
-        if (KisView *v = m_mainWindow->activeView()) {
-            if (KisImageSP img = v->image()) {
-                QSet<QString> existing;
-                if (KisNodeSP root = img->root()) {
-                    for (int i = 0; i < int(root->childCount()); ++i) {
-                        if (KisNodeSP ch = root->at(i)) existing.insert(ch->name());
-                    }
-                }
-                importedLayerCount = appendPageItemLayers(img, existing);
-                if (importedLayerCount > 0 && img->root()) {
-                    KisPaintLayerSP drawLayer = new KisPaintLayer(img, tr("Paint Layer"), OPACITY_OPAQUE_U8);
-                    img->addNode(drawLayer, img->root(), img->root()->lastChild());
-                    topPaintLayer = drawLayer;
-                }
-                img->refreshGraphAsync();
-            }
-        }
-    } else {
-        KisDocument *doc = KisPart::instance()->createDocument();
+    if (!QFileInfo::exists(kraAbsPath)) {
+        // Build the multi-layer .kra offscreen first and wait for save to complete, then open
+        // via KisMainWindow::openDocument() so KisShapeController builds every KoShapeLayer cleanly!
+        QScopedPointer<KisDocument> builder(KisPart::instance()->createDocument());
         const KoColorSpace *cs = KoColorSpaceRegistry::instance()->colorSpace(
             RGBAColorModelID.id(), Integer8BitsColorDepthID.id(), QString());
         KoColor bg(paperColor.isValid() ? paperColor : QColor(QStringLiteral("#F4EFE6")), cs);
         const double resPxPerPt = dpi / 72.0;
-        doc->newImage(tr("Sketchbook Page %1").arg(pageIndex + 1),
-                      pagePx.width(), pagePx.height(),
-                      cs, bg, KisConfig::RASTER_LAYER, 1,
-                      tr("Painted directly inside mCanvas Sketchbook"),
-                      resPxPerPt);
+        builder->newImage(tr("Sketchbook Page %1").arg(pageIndex + 1),
+                          pagePx.width(), pagePx.height(),
+                          cs, bg, KisConfig::RASTER_LAYER, 1,
+                          tr("Painted directly inside mCanvas Sketchbook"),
+                          resPxPerPt);
 
-        if (KisImageSP img = doc->image()) {
+        if (KisImageSP img = builder->image()) {
             KisNodeSP root = img->root();
-            // 1. Replace default background with full-resolution Paper Background (paper color + grain + template)
             if (root) {
-                for (int i = int(root->childCount()) - 1; i >= 0; --i) {
-                    img->removeNode(root->at(i));
-                }
+                // Convert initial layer in-place into locked Paper Background (paper color + grain + template)
                 const QImage paperImg = MCanvasSketchbookRender::renderPageBackgroundImage(bookDoc, pageIndex, pagePx);
-                KisPaintLayerSP paperLayer = new KisPaintLayer(img, tr("Paper Background"), OPACITY_OPAQUE_U8);
-                paperLayer->paintDevice()->convertFromQImage(paperImg, nullptr, 0, 0);
-                paperLayer->setUserLocked(true);
-                img->addNode(paperLayer, root, KisNodeSP());
+                KisNodeSP firstLayer = root->firstChild();
+                if (firstLayer && firstLayer->paintDevice()) {
+                    firstLayer->setName(tr("Paper Background"));
+                    firstLayer->paintDevice()->convertFromQImage(paperImg, nullptr, 0, 0);
+                    firstLayer->setUserLocked(true);
+                } else {
+                    KisPaintLayerSP paperLayer = new KisPaintLayer(img, tr("Paper Background"), OPACITY_OPAQUE_U8);
+                    paperLayer->paintDevice()->convertFromQImage(paperImg, nullptr, 0, 0);
+                    paperLayer->setUserLocked(true);
+                    img->addNode(paperLayer, root, KisNodeSP());
+                }
 
-                // 2. Import EVERY current page element as its own editable layer in its exact position, scale, rotation, opacity & blend mode!
+                // Import EVERY current page element as its own editable layer in its exact position, scale, rotation, opacity & blend mode!
                 importedLayerCount = appendPageItemLayers(img, QSet<QString>());
 
-                // 3. Add a fresh active transparent Paint Layer right on top so user can draw immediately
+                // Add a fresh active transparent Paint Layer right on top so user can draw immediately
                 KisPaintLayerSP drawLayer = new KisPaintLayer(img, tr("Paint Layer"), OPACITY_OPAQUE_U8);
                 img->addNode(drawLayer, root, root->lastChild());
-                topPaintLayer = drawLayer;
+                img->refreshGraphAsync();
                 img->waitForDone();
             }
         }
 
-        doc->saveAs(kraAbsPath, "application/x-krita", false);
-        KisPart::instance()->addDocument(doc);
-        m_mainWindow->addViewAndNotifyLoadingCompleted(doc);
+        builder->setFileBatchMode(true);
+        builder->saveAs(kraAbsPath, "application/x-krita", false);
+        builder->waitForSavingToComplete();
+    } else {
+        // Reopening an existing painted page: append any newly-added sketchbook items into the .kra
+        // offscreen if needed, or directly after opening.
     }
 
-    if (topPaintLayer && m_mainWindow->viewManager() && m_mainWindow->viewManager()->nodeManager()) {
-        m_mainWindow->viewManager()->nodeManager()->slotNonUiActivatedNode(topPaintLayer);
+    m_mainWindow->openDocument(kraAbsPath, KisMainWindow::None);
+
+    // If this was an already-existing .kra and the user added new elements on the sketchbook page,
+    // append those newly-added items cleanly once the document & KisShapeController are ready.
+    if (KisView *v = m_mainWindow->activeView()) {
+        if (KisImageSP img = v->image()) {
+            QSet<QString> existing;
+            if (KisNodeSP root = img->root()) {
+                for (int i = 0; i < int(root->childCount()); ++i) {
+                    if (KisNodeSP ch = root->at(i)) existing.insert(ch->name());
+                }
+            }
+            const int newlyAdded = appendPageItemLayers(img, existing);
+            if (newlyAdded > 0) {
+                importedLayerCount += newlyAdded;
+                if (img->root()) {
+                    KisPaintLayerSP drawLayer = new KisPaintLayer(img, tr("Paint Layer"), OPACITY_OPAQUE_U8);
+                    img->addNode(drawLayer, img->root(), img->root()->lastChild());
+                }
+                img->refreshGraphAsync();
+            }
+
+            // Safely activate the top unlocked Paint Layer on the next event-loop tick once KoShapeLayers exist
+            QPointer<KisView> safeView(v);
+            QTimer::singleShot(60, this, [this, safeView]() {
+                if (m_destroying || !safeView || !safeView->document() || !safeView->image() || !safeView->image()->root()) {
+                    return;
+                }
+                KisNodeSP root = safeView->image()->root();
+                KisNodeSP target;
+                for (int i = int(root->childCount()) - 1; i >= 0; --i) {
+                    KisNodeSP ch = root->at(i);
+                    if (ch && !ch->userLocked() && safeView->document()->shapeForNode(ch)) {
+                        target = ch;
+                        break;
+                    }
+                }
+                if (target && m_mainWindow && m_mainWindow->viewManager() && m_mainWindow->viewManager()->nodeManager()) {
+                    m_mainWindow->viewManager()->nodeManager()->slotNonUiActivatedNode(target);
+                }
+            });
+        }
     }
 
     if (m_returnToBookBtn) {
@@ -3184,11 +3214,16 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
     KisDocument *paintedDoc = activeV ? activeV->document() : nullptr;
 
     if (paintedDoc) {
+        if (KisImageSP img = paintedDoc->image()) {
+            img->waitForDone();
+        }
         if (!m_paintingBookKraAbsPath.isEmpty()) {
             paintedDoc->saveAs(m_paintingBookKraAbsPath, "application/x-krita", false);
         } else {
             paintedDoc->save(false, nullptr);
         }
+        paintedDoc->waitForSavingToComplete();
+
         if (KisImageSP img = paintedDoc->image()) {
             // Temporarily hide animated GIF/Video reference layers when flattening so live animations play cleanly on top!
             QList<KisNodeSP> hiddenAnimRefs;
@@ -3210,6 +3245,7 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
                 ch->setVisible(true);
             }
         }
+        paintedDoc->setModified(false);
     }
 
     const int pgIdx = m_paintingBookPageIndex;
@@ -3226,12 +3262,11 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
     closePopover();
     closeTimelineDrawer();
 
-    // Close the temporary painting view so future Paint Page sessions always load cleanly
-    if (activeV) {
-        activeV->close();
-    }
-    if (paintedDoc) {
-        KisPart::instance()->removeDocument(paintedDoc, true);
+    // Close the painted subwindow via QMdiArea (exact safe path used by KisMainWindow::slotFileCloseAll)
+    if (QMdiArea *mdi = m_mainWindow->findChild<QMdiArea *>()) {
+        if (QMdiSubWindow *sub = mdi->activeSubWindow()) {
+            sub->close();
+        }
     }
 
     if (m_sketchbookWidget && m_sketchbookWidget->hasOpenSketchbook()) {
