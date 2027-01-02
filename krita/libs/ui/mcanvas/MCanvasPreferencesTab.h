@@ -68,6 +68,7 @@ private:
 
     QComboBox *m_btnSizeCombo {nullptr};
     QCheckBox *m_snapGuidesCheck {nullptr};
+    QCheckBox *m_separateEraserCheck {nullptr};
 
     QComboBox *m_thumbModeCombo {nullptr};
     QCheckBox *m_autoSaveCheck {nullptr};

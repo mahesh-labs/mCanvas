@@ -5,6 +5,8 @@
 #ifndef MCANVAS_OVERLAY_H
 #define MCANVAS_OVERLAY_H
 
+#include "kis_types.h"
+
 #include <QMap>
 #include <QObject>
 #include <QPoint>
@@ -93,6 +95,7 @@ private Q_SLOTS:
     void onActiveToolChanged();
     void onForegroundColorChanged(const KoColor &color);
     void onOpacityChanged(qreal opacity);
+    void onPaintOpPresetChanged(const KisPaintOpPresetSP preset);
     void syncBrushAndUndoState();
     void togglePopoverDocker(const QStringList &candidateDockerIds,
                              const QString &title,
@@ -142,6 +145,14 @@ private:
     void hideLegacyDesktopChrome();
     void restoreClassicDesktopChrome();
     void updateColorSwatch();
+    void updateTransparentSwatchIcon();
+    void loadSeparateEraserMemory();
+    void saveSeparateEraserMemory();
+    KisPaintOpPresetSP resolvePresetByName(const QString &name, bool fallbackToEraser) const;
+    void captureCurrentSlotState();
+    void activatePaintBrushTool(bool transparentColor, bool openLibraryIfAlreadyActive);
+    void activateSeparateEraserTool(bool openLibraryIfAlreadyActive);
+    void toggleTransparentColorMode();
     void updateDocumentPill();
     void updateBottomContextPill();
     void updatePinnedScrollBounds(bool horizontal);
@@ -210,8 +221,21 @@ private:
     QToolButton *m_toolOptsBtn {nullptr};
     QToolButton *m_addDockerBtn {nullptr};
     QToolButton *m_colorBtn {nullptr};
+    QToolButton *m_transparentColorBtn {nullptr};
     QStringList m_pinnedDockerIds;
     QMap<QString, QToolButton *> m_pinnedDockerButtons;
+
+    // Separate Eraser + Transparent Color state (Clip Studio mode; default OFF = Krita default)
+    bool m_separateEraserEnabled {false};
+    bool m_usingSeparateEraser {false};
+    bool m_brushTransparentColor {false};
+    bool m_switchingBrushEraser {false};
+    QString m_savedBrushPresetName;
+    qreal m_savedBrushSize {-1.0};
+    qreal m_savedBrushOpacity {-1.0};
+    QString m_savedEraserPresetName;
+    qreal m_savedEraserSize {-1.0};
+    qreal m_savedEraserOpacity {-1.0};
 
     // SlidersBox controls
     MCanvasTouchSlider *m_sizeSlider {nullptr};

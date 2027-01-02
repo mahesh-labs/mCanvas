@@ -19,6 +19,8 @@
 #include "KisDocument.h"
 #include "KisMainWindow.h"
 #include "KisPart.h"
+#include "KisResourceModel.h"
+#include "KisResourceServerProvider.h"
 #include "KisView.h"
 #include "KisViewManager.h"
 #include "canvas/kis_canvas2.h"
@@ -44,6 +46,7 @@
 #include <KoToolManager.h>
 #include <brushengine/kis_paintop_preset.h>
 
+#include <QAbstractScrollArea>
 #include <QAction>
 #include <QApplication>
 #include <QBoxLayout>
@@ -58,6 +61,13 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QGraphicsDropShadowEffect>
+#include <QLineEdit>
+#include <QMdiArea>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPlainTextEdit>
+#include <QTabBar>
+#include <QTextEdit>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -319,7 +329,7 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
             connect(rp, &KisCanvasResourceProvider::sigOpacityChanged,
                     this, &MCanvasOverlay::onOpacityChanged);
             connect(rp, &KisCanvasResourceProvider::sigPaintOpPresetChanged,
-                    this, &MCanvasOverlay::syncBrushAndUndoState);
+                    this, &MCanvasOverlay::onPaintOpPresetChanged);
             connect(rp, &KisCanvasResourceProvider::sigEffectiveCompositeOpChanged,
                     this, &MCanvasOverlay::syncBrushAndUndoState);
             connect(rp, &KisCanvasResourceProvider::sigNodeChanged,
@@ -393,6 +403,7 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
 
     QTimer::singleShot(0, this, [this]() {
         applyX11WindowIdentity(m_mainWindow);
+        loadSeparateEraserMemory();
         applyBoxOrientation(HudBoxId::MenuBox, isHorizontalEdge(m_menuBoxState.edge));
         applyBoxOrientation(HudBoxId::ToolsBox, isHorizontalEdge(m_toolsBoxState.edge));
         applyBoxOrientation(HudBoxId::SlidersBox, isHorizontalEdge(m_slidersBoxState.edge));
@@ -614,6 +625,12 @@ void MCanvasOverlay::buildTopPills()
     m_brushBtn = makeIconBtn(QStringLiteral("krita_tool_freehand"), QStringLiteral("✎"),
                              tr("Brush (tap again for Brush Library)"), m_rightPill, true);
     connect(m_brushBtn, &QToolButton::clicked, this, [this]() {
+        if (m_separateEraserEnabled) {
+            const bool alreadyBrush = (KoToolManager::instance()->activeToolId() == QStringLiteral("KritaShape/KisToolBrush"))
+                                      && !m_usingSeparateEraser;
+            activatePaintBrushTool(alreadyBrush ? m_brushTransparentColor : false, alreadyBrush);
+            return;
+        }
         const bool alreadyBrush = KoToolManager::instance()->activeToolId() == QStringLiteral("KritaShape/KisToolBrush")
                                   && m_mainWindow->viewManager()
                                   && !m_mainWindow->viewManager()->canvasResourceProvider()->eraserMode();
@@ -631,6 +648,12 @@ void MCanvasOverlay::buildTopPills()
 
     m_eraserBtn = makeIconBtn(QStringLiteral("draw-eraser"), QStringLiteral("⌫"), tr("Eraser Mode"), m_rightPill, true);
     connect(m_eraserBtn, &QToolButton::clicked, this, [this]() {
+        if (m_separateEraserEnabled) {
+            const bool alreadyEraser = (KoToolManager::instance()->activeToolId() == QStringLiteral("KritaShape/KisToolBrush"))
+                                       && m_usingSeparateEraser;
+            activateSeparateEraserTool(alreadyEraser);
+            return;
+        }
         KoToolManager::instance()->switchToolRequested(QStringLiteral("KritaShape/KisToolBrush"));
         if (m_mainWindow->viewManager()) {
             auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
@@ -690,6 +713,18 @@ void MCanvasOverlay::buildTopPills()
     m_colorBtn->setCursor(Qt::PointingHandCursor);
     m_colorBtn->installEventFilter(this);
 
+    // Clip Studio–style Checkered Transparent Color Swatch (shown below Color Picker when Separate Eraser is enabled)
+    m_transparentColorBtn = new QToolButton(m_rightPill);
+    m_transparentColorBtn->setObjectName(QStringLiteral("mcanvasTransparentColorBtn"));
+    m_transparentColorBtn->setFixedSize(32, 32);
+    m_transparentColorBtn->setCheckable(true);
+    m_transparentColorBtn->setCursor(Qt::PointingHandCursor);
+    m_transparentColorBtn->setToolTip(tr("Transparent Color — erase with active Paint Brush (C)"));
+    connect(m_transparentColorBtn, &QToolButton::clicked, this, [this]() {
+        toggleTransparentColorMode();
+    });
+    m_transparentColorBtn->setVisible(false);
+
     m_colorDropBubble = new QLabel(m_mainWindow);
     m_colorDropBubble->setFixedSize(38, 38);
     m_colorDropBubble->setAttribute(Qt::WA_TransparentForMouseEvents, true);
@@ -702,6 +737,7 @@ void MCanvasOverlay::buildTopPills()
     m_rightLayout->addWidget(m_rightPinnedScroll, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_addDockerBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_colorBtn, 0, Qt::AlignCenter);
+    m_rightLayout->addWidget(m_transparentColorBtn, 0, Qt::AlignCenter);
     m_rightLayout->addWidget(m_rightGrip, 0, Qt::AlignCenter); // Drag handle at END!
 
     // ===== Minimal Frameless Window Controls Pill (⋮⋮ ─ □ ✕) =====
@@ -812,8 +848,8 @@ void MCanvasOverlay::updatePinnedScrollBounds(bool horizontal)
     const int sp = 4;
     const int naturalLen = count * btnSz + qMax(0, count - 1) * sp;
 
-    // Reserve enough room for the fixed core icons (Brush, Eraser, ToolOpts, Divider, +, Color, Grip) + margins
-    const int fixedCoreLen = 4 * btnSz + 32 + 16 + 1 + 8 * sp + 16;
+    // Reserve enough room for the fixed core icons (Brush, Eraser, ToolOpts, Divider, +, Color, [Transparent], Grip) + margins
+    const int fixedCoreLen = 4 * btnSz + 32 + (m_separateEraserEnabled ? (32 + sp) : 0) + 16 + 1 + 8 * sp + 16;
     int maxEdgeAvail = 480;
     if (m_mainWindow) {
         if (horizontal) {
@@ -964,6 +1000,14 @@ void MCanvasOverlay::buildEdgeRail()
             return;
         }
         m_mainWindow->viewManager()->canvasResourceProvider()->setSize(val);
+        if (m_separateEraserEnabled && !m_switchingBrushEraser) {
+            if (m_usingSeparateEraser) {
+                m_savedEraserSize = val;
+                saveSeparateEraserMemory();
+            } else {
+                m_savedBrushSize = val;
+            }
+        }
     });
 
     m_eyedropperBtn = makeIconBtn(QStringLiteral("krita_tool_color_sampler"), QStringLiteral("◎"),
@@ -991,6 +1035,14 @@ void MCanvasOverlay::buildEdgeRail()
             return;
         }
         m_mainWindow->viewManager()->canvasResourceProvider()->setOpacity(val / 100.0);
+        if (m_separateEraserEnabled && !m_switchingBrushEraser) {
+            if (m_usingSeparateEraser) {
+                m_savedEraserOpacity = val / 100.0;
+                saveSeparateEraserMemory();
+            } else {
+                m_savedBrushOpacity = val / 100.0;
+            }
+        }
     });
 
     m_undoBtn = makeIconBtn(QStringLiteral("edit-undo"), QStringLiteral("↶"), tr("Undo"), m_edgeRail);
@@ -1426,6 +1478,38 @@ void MCanvasOverlay::reloadCustomStyleSettings()
     const MCanvasTheme::StyleConfig style = MCanvasTheme::loadConfig();
     m_themeMode = style.themeMode;
     m_showSnapGuides = style.showSnapGuides;
+
+    const bool prevSepEraser = m_separateEraserEnabled;
+    m_separateEraserEnabled = style.separateEraserMode;
+    if (m_transparentColorBtn) {
+        m_transparentColorBtn->setVisible(m_separateEraserEnabled);
+    }
+    if (m_eraserBtn) {
+        m_eraserBtn->setToolTip(m_separateEraserEnabled
+            ? tr("Separate Eraser (tap again for Eraser Brush Library • E)")
+            : tr("Eraser Mode"));
+    }
+    if (prevSepEraser && !m_separateEraserEnabled) {
+        // Returning to Krita default shared-eraser mode: cleanly restore Paint Brush if Separate Eraser was active
+        if (m_usingSeparateEraser) {
+            activatePaintBrushTool(false, false);
+        }
+        m_usingSeparateEraser = false;
+        m_brushTransparentColor = false;
+    } else if (!prevSepEraser && m_separateEraserEnabled) {
+        m_usingSeparateEraser = false;
+        m_brushTransparentColor = false;
+        if (m_mainWindow->viewManager() && m_mainWindow->viewManager()->canvasResourceProvider()) {
+            auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+            if (rp->eraserMode()) {
+                m_brushTransparentColor = true;
+            }
+        }
+    }
+    updatePinnedScrollBounds(isHorizontalEdge(m_toolsBoxState.edge));
+    if (m_rightPill) {
+        m_rightPill->adjustSize();
+    }
 
     KConfigGroup grp = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
     m_autoSaveEnabled = grp.readEntry(QStringLiteral("AutoSaveEnabled"), m_autoSaveEnabled);
@@ -1941,12 +2025,59 @@ void MCanvasOverlay::hideLegacyDesktopChrome()
             dock->hide();
         }
     }
+    // Hide legacy QMdiArea document tab bar (top black strip) and canvas scrollbars (bottom/side black strip)
+    // since mCanvas has its own document switcher pill and touch/Space+drag pan!
+    const QList<QMdiArea *> mdis = m_mainWindow->findChildren<QMdiArea *>();
+    for (QMdiArea *mdi : mdis) {
+        if (!mdi) continue;
+        mdi->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        mdi->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        const QList<QTabBar *> bars = mdi->findChildren<QTabBar *>(QString(), Qt::FindDirectChildrenOnly);
+        for (QTabBar *tb : bars) {
+            if (tb) {
+                tb->setMaximumHeight(0);
+                tb->hide();
+            }
+        }
+    }
+    const QList<QAbstractScrollArea *> scrollAreas = m_mainWindow->findChildren<QAbstractScrollArea *>();
+    for (QAbstractScrollArea *sa : scrollAreas) {
+        if (!sa) continue;
+        const QString cls = QString::fromLatin1(sa->metaObject()->className());
+        if (cls.contains(QStringLiteral("CanvasController"), Qt::CaseInsensitive)) {
+            sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            sa->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        }
+    }
 }
 
 void MCanvasOverlay::restoreClassicDesktopChrome()
 {
     if (!m_mainWindow) {
         return;
+    }
+    // Restore QMdiArea tab bar & canvas scrollbars for Classic Krita UI
+    const QList<QMdiArea *> mdis = m_mainWindow->findChildren<QMdiArea *>();
+    for (QMdiArea *mdi : mdis) {
+        if (!mdi) continue;
+        mdi->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        mdi->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        const QList<QTabBar *> bars = mdi->findChildren<QTabBar *>(QString(), Qt::FindDirectChildrenOnly);
+        for (QTabBar *tb : bars) {
+            if (tb) {
+                tb->setMaximumHeight(QWIDGETSIZE_MAX);
+                tb->show();
+            }
+        }
+    }
+    const QList<QAbstractScrollArea *> scrollAreas = m_mainWindow->findChildren<QAbstractScrollArea *>();
+    for (QAbstractScrollArea *sa : scrollAreas) {
+        if (!sa) continue;
+        const QString cls = QString::fromLatin1(sa->metaObject()->className());
+        if (cls.contains(QStringLiteral("CanvasController"), Qt::CaseInsensitive)) {
+            sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            sa->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        }
     }
     if (m_mainWindow->menuBar()) {
         m_mainWindow->menuBar()->show();
@@ -2181,6 +2312,14 @@ void MCanvasOverlay::onActiveToolChanged()
 
 void MCanvasOverlay::onForegroundColorChanged(const KoColor &)
 {
+    // Clip Studio behavior: picking any new foreground color automatically exits Transparent Color mode!
+    if (m_separateEraserEnabled && !m_switchingBrushEraser && !m_usingSeparateEraser && m_brushTransparentColor) {
+        m_brushTransparentColor = false;
+        if (m_mainWindow && m_mainWindow->viewManager() && m_mainWindow->viewManager()->canvasResourceProvider()) {
+            m_mainWindow->viewManager()->canvasResourceProvider()->setEraserMode(false);
+        }
+        syncBrushAndUndoState();
+    }
     updateColorSwatch();
 }
 
@@ -2189,6 +2328,311 @@ void MCanvasOverlay::onOpacityChanged(qreal opacity)
     m_syncingSliders = true;
     m_opacitySlider->setValue(opacity * 100.0);
     m_syncingSliders = false;
+    if (m_separateEraserEnabled && !m_switchingBrushEraser) {
+        if (m_usingSeparateEraser) {
+            m_savedEraserOpacity = opacity;
+        } else {
+            m_savedBrushOpacity = opacity;
+        }
+    }
+}
+
+void MCanvasOverlay::onPaintOpPresetChanged(const KisPaintOpPresetSP preset)
+{
+    if (m_destroying || !m_mainWindow) {
+        return;
+    }
+    if (m_separateEraserEnabled && !m_switchingBrushEraser && preset) {
+        const QString pname = preset->name();
+        if (m_usingSeparateEraser) {
+            m_savedEraserPresetName = pname;
+            saveSeparateEraserMemory();
+            // Ensure ANY brush chosen while in Separate Eraser mode always erases!
+            QTimer::singleShot(0, this, [this]() {
+                if (m_destroying || !m_separateEraserEnabled || !m_usingSeparateEraser || !m_mainWindow || !m_mainWindow->viewManager()) {
+                    return;
+                }
+                auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+                if (rp && !rp->eraserMode()) {
+                    rp->setEraserMode(true);
+                }
+                syncBrushAndUndoState();
+            });
+        } else {
+            m_savedBrushPresetName = pname;
+            // Preserve Transparent Color mode if currently painting transparency with Paint Brush
+            const bool wantTrans = m_brushTransparentColor;
+            QTimer::singleShot(0, this, [this, wantTrans]() {
+                if (m_destroying || !m_separateEraserEnabled || m_usingSeparateEraser || !m_mainWindow || !m_mainWindow->viewManager()) {
+                    return;
+                }
+                auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+                if (rp && rp->eraserMode() != wantTrans) {
+                    rp->setEraserMode(wantTrans);
+                }
+                syncBrushAndUndoState();
+            });
+        }
+    }
+    syncBrushAndUndoState();
+}
+
+void MCanvasOverlay::loadSeparateEraserMemory()
+{
+    KConfigGroup grp = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+    m_savedEraserPresetName = grp.readEntry(QStringLiteral("SeparateEraserPreset"), QString());
+    m_savedEraserSize = grp.readEntry(QStringLiteral("SeparateEraserSize"), -1.0);
+    m_savedEraserOpacity = grp.readEntry(QStringLiteral("SeparateEraserOpacity"), -1.0);
+}
+
+void MCanvasOverlay::saveSeparateEraserMemory()
+{
+    KConfigGroup grp = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+    if (!m_savedEraserPresetName.isEmpty()) {
+        grp.writeEntry(QStringLiteral("SeparateEraserPreset"), m_savedEraserPresetName);
+    }
+    if (m_savedEraserSize > 0.0) {
+        grp.writeEntry(QStringLiteral("SeparateEraserSize"), m_savedEraserSize);
+    }
+    if (m_savedEraserOpacity > 0.0) {
+        grp.writeEntry(QStringLiteral("SeparateEraserOpacity"), m_savedEraserOpacity);
+    }
+}
+
+KisPaintOpPresetSP MCanvasOverlay::resolvePresetByName(const QString &name, bool fallbackToEraser) const
+{
+    KisPaintOpPresetResourceServer *rserver = KisResourceServerProvider::instance()->paintOpPresetServer();
+    if (!rserver) {
+        return KisPaintOpPresetSP();
+    }
+    if (!name.isEmpty()) {
+        if (KisPaintOpPresetSP exact = rserver->resource(QString(), QString(), name)) {
+            return exact;
+        }
+    }
+    if (fallbackToEraser) {
+        const QStringList preferred = {
+            QStringLiteral("a) Eraser Circle"),
+            QStringLiteral("a)_Eraser_Circle"),
+            QStringLiteral("a) Eraser Soft"),
+            QStringLiteral("a)_Eraser_Soft"),
+            QStringLiteral("a) Eraser Small"),
+            QStringLiteral("a)_Eraser_Small"),
+            QStringLiteral("Eraser_circle"),
+            QStringLiteral("Eraser_soft"),
+        };
+        for (const QString &cand : preferred) {
+            if (KisPaintOpPresetSP p = rserver->resource(QString(), QString(), cand)) {
+                return p;
+            }
+        }
+        KisResourceModel model(ResourceType::PaintOpPresets);
+        for (int row = 0; row < model.rowCount(); ++row) {
+            const QModelIndex idx = model.index(row, 0);
+            const QString rname = idx.data(Qt::DisplayRole).toString();
+            if (rname.contains(QStringLiteral("eraser"), Qt::CaseInsensitive)) {
+                if (KisPaintOpPresetSP p = rserver->resource(QString(), QString(), rname)) {
+                    return p;
+                }
+            }
+        }
+    }
+    return KisPaintOpPresetSP();
+}
+
+void MCanvasOverlay::captureCurrentSlotState()
+{
+    if (!m_mainWindow || !m_mainWindow->viewManager() || !m_mainWindow->viewManager()->canvasResourceProvider()) {
+        return;
+    }
+    auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+    const QString curName = rp->currentPreset() ? rp->currentPreset()->name() : QString();
+    const qreal curSize = rp->size();
+    const qreal curOp = rp->opacity();
+
+    if (m_usingSeparateEraser) {
+        if (!curName.isEmpty()) m_savedEraserPresetName = curName;
+        if (curSize > 0.0) m_savedEraserSize = curSize;
+        if (curOp >= 0.0) m_savedEraserOpacity = curOp;
+        saveSeparateEraserMemory();
+    } else {
+        if (!curName.isEmpty()) m_savedBrushPresetName = curName;
+        if (curSize > 0.0) m_savedBrushSize = curSize;
+        if (curOp >= 0.0) m_savedBrushOpacity = curOp;
+    }
+}
+
+void MCanvasOverlay::activatePaintBrushTool(bool transparentColor, bool openLibraryIfAlreadyActive)
+{
+    KoToolManager::instance()->switchToolRequested(QStringLiteral("KritaShape/KisToolBrush"));
+    if (!m_mainWindow || !m_mainWindow->viewManager() || !m_mainWindow->viewManager()->canvasResourceProvider()) {
+        return;
+    }
+    auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+
+    if (m_usingSeparateEraser) {
+        captureCurrentSlotState();
+        m_switchingBrushEraser = true;
+        m_usingSeparateEraser = false;
+
+        if (KisPaintOpPresetSP brushPreset = resolvePresetByName(m_savedBrushPresetName, false)) {
+            rp->setPaintOpPreset(brushPreset);
+        }
+        if (m_savedBrushSize > 0.0) {
+            rp->setSize(m_savedBrushSize);
+        }
+        if (m_savedBrushOpacity >= 0.0) {
+            rp->setOpacity(m_savedBrushOpacity);
+        }
+        m_switchingBrushEraser = false;
+    }
+
+    m_brushTransparentColor = transparentColor;
+    rp->setEraserMode(transparentColor);
+
+    // Defer-assert eraserMode + size/opacity in case KisPaintopBox re-applied preset defaults asynchronously
+    const qreal targetSize = m_savedBrushSize;
+    const qreal targetOp = m_savedBrushOpacity;
+    QTimer::singleShot(0, this, [this, transparentColor, targetSize, targetOp]() {
+        if (m_destroying || !m_separateEraserEnabled || m_usingSeparateEraser || !m_mainWindow || !m_mainWindow->viewManager()) {
+            return;
+        }
+        auto *r = m_mainWindow->viewManager()->canvasResourceProvider();
+        if (!r) return;
+        m_switchingBrushEraser = true;
+        if (r->eraserMode() != transparentColor) r->setEraserMode(transparentColor);
+        if (targetSize > 0.0 && qAbs(r->size() - targetSize) > 0.1) r->setSize(targetSize);
+        if (targetOp >= 0.0 && qAbs(r->opacity() - targetOp) > 0.005) r->setOpacity(targetOp);
+        m_switchingBrushEraser = false;
+        syncBrushAndUndoState();
+        updateColorSwatch();
+    });
+
+    if (openLibraryIfAlreadyActive) {
+        togglePopoverDocker({QStringLiteral("PresetDocker")}, tr("Brush Library"),
+                            m_rightPill, popoverAlignForBox(HudBoxId::ToolsBox), QSize(360, 520));
+    } else {
+        closePopover();
+    }
+    syncBrushAndUndoState();
+    updateColorSwatch();
+}
+
+void MCanvasOverlay::activateSeparateEraserTool(bool openLibraryIfAlreadyActive)
+{
+    KoToolManager::instance()->switchToolRequested(QStringLiteral("KritaShape/KisToolBrush"));
+    if (!m_mainWindow || !m_mainWindow->viewManager() || !m_mainWindow->viewManager()->canvasResourceProvider()) {
+        return;
+    }
+    auto *rp = m_mainWindow->viewManager()->canvasResourceProvider();
+
+    if (!m_usingSeparateEraser) {
+        captureCurrentSlotState();
+        m_switchingBrushEraser = true;
+        m_usingSeparateEraser = true;
+
+        if (KisPaintOpPresetSP eraserPreset = resolvePresetByName(m_savedEraserPresetName, true)) {
+            m_savedEraserPresetName = eraserPreset->name();
+            rp->setPaintOpPreset(eraserPreset);
+        }
+        if (m_savedEraserSize > 0.0) {
+            rp->setSize(m_savedEraserSize);
+        } else {
+            m_savedEraserSize = rp->size();
+        }
+        if (m_savedEraserOpacity > 0.0) {
+            rp->setOpacity(m_savedEraserOpacity);
+        } else {
+            m_savedEraserOpacity = rp->opacity();
+        }
+        m_switchingBrushEraser = false;
+        saveSeparateEraserMemory();
+    }
+
+    rp->setEraserMode(true);
+
+    const qreal targetSize = m_savedEraserSize;
+    const qreal targetOp = m_savedEraserOpacity;
+    QTimer::singleShot(0, this, [this, targetSize, targetOp]() {
+        if (m_destroying || !m_separateEraserEnabled || !m_usingSeparateEraser || !m_mainWindow || !m_mainWindow->viewManager()) {
+            return;
+        }
+        auto *r = m_mainWindow->viewManager()->canvasResourceProvider();
+        if (!r) return;
+        m_switchingBrushEraser = true;
+        if (!r->eraserMode()) r->setEraserMode(true);
+        if (targetSize > 0.0 && qAbs(r->size() - targetSize) > 0.1) r->setSize(targetSize);
+        if (targetOp >= 0.0 && qAbs(r->opacity() - targetOp) > 0.005) r->setOpacity(targetOp);
+        m_switchingBrushEraser = false;
+        syncBrushAndUndoState();
+        updateColorSwatch();
+    });
+
+    if (openLibraryIfAlreadyActive) {
+        togglePopoverDocker({QStringLiteral("PresetDocker")}, tr("Eraser Brushes"),
+                            m_rightPill, popoverAlignForBox(HudBoxId::ToolsBox), QSize(360, 520));
+    } else {
+        closePopover();
+    }
+    syncBrushAndUndoState();
+    updateColorSwatch();
+}
+
+void MCanvasOverlay::toggleTransparentColorMode()
+{
+    if (!m_separateEraserEnabled) {
+        return;
+    }
+    if (m_usingSeparateEraser) {
+        // Switching from Separate Eraser to Transparent Color activates the Paint Brush in transparent mode!
+        activatePaintBrushTool(true, false);
+    } else {
+        activatePaintBrushTool(!m_brushTransparentColor, false);
+    }
+}
+
+void MCanvasOverlay::updateTransparentSwatchIcon()
+{
+    if (!m_transparentColorBtn) {
+        return;
+    }
+    const bool active = m_separateEraserEnabled && !m_usingSeparateEraser && m_brushTransparentColor;
+    const QColor accent = MCanvasTheme::loadConfig().accentColor;
+
+    // Paint crisp HiDPI Clip Studio–style grey & white checkered transparency swatch
+    const int dpr = 2;
+    const int sz = 32;
+    QPixmap pm(sz * dpr, sz * dpr);
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const QRectF circleRect(2.5, 2.5, sz - 5.0, sz - 5.0);
+    QPainterPath clip;
+    clip.addEllipse(circleRect);
+    p.save();
+    p.setClipPath(clip);
+
+    const int tile = 5;
+    for (int y = 0; y < sz; y += tile) {
+        for (int x = 0; x < sz; x += tile) {
+            const bool light = (((x / tile) + (y / tile)) % 2) == 0;
+            p.fillRect(x, y, tile, tile, light ? QColor("#EBEBF0") : QColor("#868690"));
+        }
+    }
+    p.restore();
+
+    p.setPen(QPen(active ? accent : QColor(255, 255, 255, 160), active ? 2.6 : 1.8));
+    p.setBrush(Qt::NoBrush);
+    p.drawEllipse(circleRect);
+
+    m_transparentColorBtn->setIcon(QIcon(pm));
+    m_transparentColorBtn->setIconSize(QSize(sz, sz));
+    m_transparentColorBtn->setChecked(active);
+    m_transparentColorBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: transparent; border: none; padding: 0px; border-radius: 16px; }"));
 }
 
 void MCanvasOverlay::updateColorSwatch()
@@ -2198,10 +2642,16 @@ void MCanvasOverlay::updateColorSwatch()
         col = m_mainWindow->viewManager()->canvasResourceProvider()->fgColor().toQColor();
     }
     const QString accentHex = MCanvasTheme::loadConfig().accentColor.name();
+    const bool transActive = m_separateEraserEnabled && !m_usingSeparateEraser && m_brushTransparentColor;
+    const QString idleBorder = transActive
+        ? QStringLiteral("rgba(255,255,255,95)")
+        : QStringLiteral("rgba(255,255,255,225)");
     m_colorBtn->setStyleSheet(QStringLiteral(
-        "QToolButton { background-color: %1; border: 2px solid rgba(255,255,255,220); border-radius: 16px; }"
+        "QToolButton { background-color: %1; border: 2px solid %3; border-radius: 16px; }"
         "QToolButton:hover { border: 2px solid %2; }")
-        .arg(col.name(), accentHex));
+        .arg(col.name(), accentHex, idleBorder));
+
+    updateTransparentSwatchIcon();
 }
 
 void MCanvasOverlay::updateDocumentPill()
@@ -2263,10 +2713,27 @@ void MCanvasOverlay::syncBrushAndUndoState()
         m_sizeSlider->setValue(rp->size());
         m_opacitySlider->setValue(rp->opacity() * 100.0);
         m_syncingSliders = false;
+
+        // Keep active slot's size/opacity memory synced even when changed via keyboard shortcuts ([ / ]) or Shift+drag
+        if (m_separateEraserEnabled && !m_switchingBrushEraser && isBrushTool) {
+            if (m_usingSeparateEraser) {
+                m_savedEraserSize = rp->size();
+                m_savedEraserOpacity = rp->opacity();
+            } else {
+                m_savedBrushSize = rp->size();
+                m_savedBrushOpacity = rp->opacity();
+            }
+        }
     }
 
-    m_brushBtn->setChecked(isBrushTool && !eraserActive);
-    m_eraserBtn->setChecked(isBrushTool && eraserActive);
+    if (m_separateEraserEnabled) {
+        m_brushBtn->setChecked(isBrushTool && !m_usingSeparateEraser);
+        m_eraserBtn->setChecked(isBrushTool && m_usingSeparateEraser);
+        updateTransparentSwatchIcon();
+    } else {
+        m_brushBtn->setChecked(isBrushTool && !eraserActive);
+        m_eraserBtn->setChecked(isBrushTool && eraserActive);
+    }
     m_eyedropperBtn->setChecked(activeTool == QStringLiteral("KritaSelected/KisToolColorSampler"));
 
     const QString popKey = m_popover->isVisible() ? m_popover->activeKey() : QString();
@@ -2790,6 +3257,9 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
             m_colorDropBubble->hide();
             if (wasDragging) {
                 performColorDropAt(MCanvasCompat::eventGlobalPos(me));
+            } else if (m_separateEraserEnabled && !m_usingSeparateEraser && m_brushTransparentColor) {
+                // Clip Studio feel: tapping the Color swatch while in Transparent Color mode immediately switches back to painting color!
+                activatePaintBrushTool(false, false);
             } else {
                 togglePopoverDocker(
                     {QStringLiteral("WideGamutColorSelector"),
@@ -2801,6 +3271,41 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
                     QSize(340, 430));
             }
             return true;
+        }
+    }
+
+    // Clip Studio–style E (Separate Eraser toggle) & C (Transparent Color toggle) shortcuts when Separate Eraser mode is ON
+    if (m_separateEraserEnabled && isCanvasVisible() &&
+        !QApplication::activeModalWidget() && !QApplication::activePopupWidget() &&
+        (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        const bool plainKey = (ke->modifiers() == Qt::NoModifier) && !ke->isAutoRepeat();
+        if (plainKey && (ke->key() == Qt::Key_E || ke->key() == Qt::Key_C)) {
+            QWidget *fw = QApplication::focusWidget();
+            const bool typingInField = fw && (qobject_cast<QLineEdit *>(fw) ||
+                                              qobject_cast<QTextEdit *>(fw) ||
+                                              qobject_cast<QPlainTextEdit *>(fw) ||
+                                              fw->inherits("QAbstractSpinBox"));
+            const bool belongsToMain = !fw || fw->window() == m_mainWindow;
+            if (!typingInField && belongsToMain) {
+                if (event->type() == QEvent::ShortcutOverride) {
+                    event->accept();
+                    return true;
+                }
+                if (ke->key() == Qt::Key_E) {
+                    const bool isBrushTool = (KoToolManager::instance()->activeToolId() == QStringLiteral("KritaShape/KisToolBrush"));
+                    if (isBrushTool && m_usingSeparateEraser) {
+                        activatePaintBrushTool(false, false);
+                    } else {
+                        activateSeparateEraserTool(false);
+                    }
+                    return true;
+                }
+                if (ke->key() == Qt::Key_C) {
+                    toggleTransparentColorMode();
+                    return true;
+                }
+            }
         }
     }
 

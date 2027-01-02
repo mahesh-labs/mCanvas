@@ -241,6 +241,30 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
 
     root->addWidget(hudCard);
 
+    // ===== Section 2b: Brush & Eraser Workflow =====
+    root->addWidget(makePrefsSection(tr("Brush & Eraser Workflow"), content));
+
+    auto *brushCard = new QFrame(content);
+    brushCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *brushLayout = new QVBoxLayout(brushCard);
+    brushLayout->setContentsMargins(16, 14, 16, 14);
+    brushLayout->setSpacing(6);
+
+    m_separateEraserCheck = new QCheckBox(
+        tr("Separate Eraser tool & Transparent Color swatch (Clip Studio mode)"), brushCard);
+    brushLayout->addWidget(m_separateEraserCheck);
+
+    auto *sepEraserHint = new QLabel(
+        tr("Gives Eraser (E) its own independent brush selector, size, and opacity, and adds a checkered transparent "
+           "color swatch below the Color Picker (C) so your Paint Brush can also erase seamlessly. "
+           "Leave unchecked for Krita's default shared-eraser behavior."),
+        brushCard);
+    sepEraserHint->setWordWrap(true);
+    sepEraserHint->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 11px; background: transparent; border: none;"));
+    brushLayout->addWidget(sepEraserHint);
+
+    root->addWidget(brushCard);
+
     // ===== Section 3: Animation & Auto-Save =====
     root->addWidget(makePrefsSection(tr("Animation & Auto-Save"), content));
 
@@ -335,6 +359,9 @@ void MCanvasPreferencesTab::loadFromConfig(const MCanvasTheme::StyleConfig &styl
     m_btnSizeCombo->setCurrentIndex(szIdx >= 0 ? szIdx : 1);
 
     m_snapGuidesCheck->setChecked(style.showSnapGuides);
+    if (m_separateEraserCheck) {
+        m_separateEraserCheck->setChecked(style.separateEraserMode);
+    }
 
     m_thumbModeCombo->setCurrentIndex(qBound(0, timelineThumbMode, 3));
     m_autoSaveCheck->setChecked(autoSaveEnabled);
@@ -355,6 +382,7 @@ MCanvasTheme::StyleConfig MCanvasPreferencesTab::currentStyleConfig() const
     cfg.hudOpacityPercent = m_opacitySlider->value();
     cfg.hudButtonSize = m_btnSizeCombo->currentData().toInt();
     cfg.showSnapGuides = m_snapGuidesCheck->isChecked();
+    cfg.separateEraserMode = m_separateEraserCheck ? m_separateEraserCheck->isChecked() : false;
     return cfg;
 }
 

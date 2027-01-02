@@ -53,6 +53,7 @@ StyleConfig defaultConfig()
     cfg.hudButtonSize = 36;
 #endif
     cfg.showSnapGuides = true;
+    cfg.separateEraserMode = false;
     return cfg;
 }
 
@@ -69,6 +70,7 @@ StyleConfig loadConfig()
     cfg.hudOpacityPercent = qBound(55, grp.readEntry(QStringLiteral("HudOpacityPercent"), cfg.hudOpacityPercent), 100);
     cfg.hudButtonSize = qBound(30, grp.readEntry(QStringLiteral("HudButtonSize"), cfg.hudButtonSize), 46);
     cfg.showSnapGuides = grp.readEntry(QStringLiteral("ShowSnapGuides"), cfg.showSnapGuides);
+    cfg.separateEraserMode = grp.readEntry(QStringLiteral("SeparateEraserMode"), cfg.separateEraserMode);
     return cfg;
 }
 
@@ -81,6 +83,7 @@ void saveConfig(const StyleConfig &cfg)
     grp.writeEntry(QStringLiteral("HudOpacityPercent"), qBound(55, cfg.hudOpacityPercent, 100));
     grp.writeEntry(QStringLiteral("HudButtonSize"), qBound(30, cfg.hudButtonSize, 46));
     grp.writeEntry(QStringLiteral("ShowSnapGuides"), cfg.showSnapGuides);
+    grp.writeEntry(QStringLiteral("SeparateEraserMode"), cfg.separateEraserMode);
     grp.sync();
 }
 
