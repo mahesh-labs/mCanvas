@@ -88,6 +88,10 @@ private:
 
     QCheckBox *m_autoUpdateCheck {nullptr};
     QCheckBox *m_remoteNotifCheck {nullptr};
+
+    // Stylus barrel button mapping
+    QComboBox *m_stylusLowerCombo {nullptr};
+    QComboBox *m_stylusUpperCombo {nullptr};
 };
 
 #endif // MCANVAS_PREFERENCES_TAB_H

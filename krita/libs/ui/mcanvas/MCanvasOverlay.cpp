@@ -5648,6 +5648,38 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
     }
 #endif
 
+    // ===== Custom Stylus Barrel Button Mapping (XButton1 = Lower, XButton2 = Upper) =====
+    if (event->type() == QEvent::MouseButtonPress && isCanvasVisible() &&
+        !QApplication::activeModalWidget() && !QApplication::activePopupWidget()) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::XButton1 || me->button() == Qt::XButton2) {
+            const KConfigGroup grp = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+            const QString key = (me->button() == Qt::XButton1)
+                                    ? QStringLiteral("StylusLowerAction")
+                                    : QStringLiteral("StylusUpperAction");
+            const QString mapped = grp.readEntry(key, QStringLiteral("default"));
+            if (mapped == QLatin1String("radial")) {
+                openRadialMenuAtCursor();
+                return true;
+            } else if (mapped == QLatin1String("eyedropper")) {
+                sampleCanvasColorAtGlobalPos(MCanvasCompat::eventGlobalPos(me));
+                return true;
+            } else if (mapped == QLatin1String("eraser")) {
+                executeRadialAction(QStringLiteral("toggle_eraser"));
+                return true;
+            } else if (mapped == QLatin1String("undo")) {
+                executeRadialAction(QStringLiteral("undo"));
+                return true;
+            } else if (mapped == QLatin1String("redo")) {
+                executeRadialAction(QStringLiteral("redo"));
+                return true;
+            } else if (mapped == QLatin1String("pure_canvas")) {
+                setPureCanvasMode(!m_pureCanvasMode);
+                return true;
+            }
+        }
+    }
+
     // ===== Animator's Pegbar Flip-Scrubbing & Audio Waveform Strip Paint =====
     if (watched == m_pegbarFlipBtn) {
         if (event->type() == QEvent::MouseButtonPress) {

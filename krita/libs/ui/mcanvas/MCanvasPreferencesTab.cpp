@@ -4,6 +4,7 @@
 
 #include "MCanvasPreferencesTab.h"
 
+#include "MCanvasCompat.h"
 #include "MCanvasNotifications.h"
 #include "MCanvasUpdater.h"
 
@@ -23,9 +24,12 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMouseEvent>
+#include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSlider>
+#include <QTabletEvent>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -414,6 +418,136 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
 
     root->addWidget(animCard);
 
+    // ===== Section 3b: Stylus Barrel Buttons & Live Pressure Scratchpad =====
+    root->addWidget(makePrefsSection(tr("Stylus & Pen Input"), content));
+
+    auto *stylusCard = new QFrame(content);
+    stylusCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *stylusLay = new QVBoxLayout(stylusCard);
+    stylusLay->setContentsMargins(16, 14, 16, 14);
+    stylusLay->setSpacing(10);
+
+    auto *stylusForm = new QFormLayout();
+    stylusForm->setSpacing(10);
+    auto populateStylusCombo = [](QComboBox *cb) {
+        cb->addItem(tr("Default (System / Krita)"), QStringLiteral("default"));
+        cb->addItem(tr("Open Radial QuickMenu"),    QStringLiteral("radial"));
+        cb->addItem(tr("Sample Color (Eyedropper)"), QStringLiteral("eyedropper"));
+        cb->addItem(tr("Toggle Separate Eraser"),   QStringLiteral("eraser"));
+        cb->addItem(tr("Undo"),                     QStringLiteral("undo"));
+        cb->addItem(tr("Redo"),                     QStringLiteral("redo"));
+        cb->addItem(tr("Toggle Pure Canvas HUD"),   QStringLiteral("pure_canvas"));
+    };
+    m_stylusLowerCombo = new QComboBox(stylusCard);
+    populateStylusCombo(m_stylusLowerCombo);
+    const QString savedLower = grp.readEntry(QStringLiteral("StylusLowerAction"), QStringLiteral("default"));
+    m_stylusLowerCombo->setCurrentIndex(qMax(0, m_stylusLowerCombo->findData(savedLower)));
+    stylusForm->addRow(tr("Lower Barrel Button"), m_stylusLowerCombo);
+
+    m_stylusUpperCombo = new QComboBox(stylusCard);
+    populateStylusCombo(m_stylusUpperCombo);
+    const QString savedUpper = grp.readEntry(QStringLiteral("StylusUpperAction"), QStringLiteral("default"));
+    m_stylusUpperCombo->setCurrentIndex(qMax(0, m_stylusUpperCombo->findData(savedUpper)));
+    stylusForm->addRow(tr("Upper Barrel Button"), m_stylusUpperCombo);
+    stylusLay->addLayout(stylusForm);
+
+    // Interactive Live Pressure Test Scratchpad widget
+    class PressureScratchpad : public QWidget {
+    public:
+        explicit PressureScratchpad(QWidget *p) : QWidget(p) {
+            setFixedHeight(110);
+            setCursor(Qt::CrossCursor);
+            setAttribute(Qt::WA_StaticContents, true);
+        }
+        void clearPad() {
+            m_strokes.clear();
+            m_lastPressure = 0.0;
+            update();
+        }
+    protected:
+        struct Seg { QPointF a, b; qreal w; };
+        void paintEvent(QPaintEvent *) override {
+            QPainter p(this);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.setPen(QPen(QColor(255, 255, 255, 28), 1.0));
+            p.setBrush(QColor("#111118"));
+            p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 10, 10);
+            if (m_strokes.isEmpty()) {
+                p.setPen(QColor("#8E8E93"));
+                p.drawText(rect(), Qt::AlignCenter, tr("Draw here with your stylus or mouse to test pressure response"));
+            } else {
+                const QColor accent = MCanvasTheme::loadConfig().accentColor;
+                for (const Seg &s : m_strokes) {
+                    p.setPen(QPen(accent.lighter(115), s.w, Qt::SolidLine, Qt::RoundCap));
+                    p.drawLine(s.a, s.b);
+                }
+            }
+            if (m_lastPressure > 0.0) {
+                p.setPen(QColor("#D1D1D6"));
+                p.drawText(rect().adjusted(10, 6, -10, -6), Qt::AlignRight | Qt::AlignTop,
+                           QStringLiteral("Pressure: %1%").arg(qRound(m_lastPressure * 100.0)));
+            }
+        }
+        void tabletEvent(QTabletEvent *e) override {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            const QPointF pt = e->position();
+#else
+            const QPointF pt = e->posF();
+#endif
+            const qreal pr = qBound(0.05, qreal(e->pressure()), 1.0);
+            if (e->type() == QEvent::TabletPress) {
+                m_drawing = true;
+                m_lastPt = pt;
+                m_lastPressure = pr;
+            } else if (e->type() == QEvent::TabletMove && m_drawing) {
+                m_strokes.append({m_lastPt, pt, 1.5 + pr * 13.5});
+                m_lastPt = pt;
+                m_lastPressure = pr;
+                update();
+            } else if (e->type() == QEvent::TabletRelease) {
+                m_drawing = false;
+            }
+            e->accept();
+        }
+        void mousePressEvent(QMouseEvent *e) override {
+            if (e->button() == Qt::LeftButton) {
+                m_drawing = true;
+                m_lastPt = MCanvasCompat::eventLocalPos(e);
+                m_lastPressure = 0.55;
+            }
+        }
+        void mouseMoveEvent(QMouseEvent *e) override {
+            if (m_drawing) {
+                const QPointF pt = MCanvasCompat::eventLocalPos(e);
+                m_strokes.append({m_lastPt, pt, 4.5});
+                m_lastPt = pt;
+                update();
+            }
+        }
+        void mouseReleaseEvent(QMouseEvent *) override { m_drawing = false; }
+    private:
+        QList<Seg> m_strokes;
+        QPointF m_lastPt;
+        qreal m_lastPressure {0.0};
+        bool m_drawing {false};
+    };
+
+    auto *padHdr = new QHBoxLayout();
+    auto *padLbl = new QLabel(tr("Live Pressure Scratchpad"), stylusCard);
+    padLbl->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 11px; font-weight: 600; background: transparent; border: none;"));
+    auto *clearPadBtn = new QPushButton(tr("Clear Pad"), stylusCard);
+    clearPadBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    padHdr->addWidget(padLbl);
+    padHdr->addStretch(1);
+    padHdr->addWidget(clearPadBtn);
+    stylusLay->addLayout(padHdr);
+
+    auto *pad = new PressureScratchpad(stylusCard);
+    connect(clearPadBtn, &QPushButton::clicked, pad, [pad]() { pad->clearPad(); });
+    stylusLay->addWidget(pad);
+
+    root->addWidget(stylusCard);
+
     // ===== Section 4: Updates & In-App Notifications (All Platforms) =====
     root->addWidget(makePrefsSection(tr("Updates & Notifications"), content));
 
@@ -634,6 +768,12 @@ void MCanvasPreferencesTab::save()
     if (m_remoteNotifCheck) {
         grp.writeEntry(QStringLiteral("RemoteNotificationsEnabled"), m_remoteNotifCheck->isChecked());
     }
+    if (m_stylusLowerCombo) {
+        grp.writeEntry(QStringLiteral("StylusLowerAction"), m_stylusLowerCombo->currentData().toString());
+    }
+    if (m_stylusUpperCombo) {
+        grp.writeEntry(QStringLiteral("StylusUpperAction"), m_stylusUpperCombo->currentData().toString());
+    }
     grp.sync();
 
     if (m_canvasBgDirty && m_canvasBgColor.isValid()) {
@@ -665,3 +805,5 @@ void MCanvasPreferencesTab::setDefault()
     if (m_autoUpdateCheck) m_autoUpdateCheck->setChecked(true);
     if (m_remoteNotifCheck) m_remoteNotifCheck->setChecked(true);
 }
+
+#include "moc_MCanvasPreferencesTab.cpp"

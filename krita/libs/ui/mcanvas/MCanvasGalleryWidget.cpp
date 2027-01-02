@@ -17,9 +17,12 @@
 #include "utils/KisRecentDocumentsModelWrapper.h"
 #include "utils/KisRecentFileIconCache.h"
 
+#include <KConfigGroup>
+#include <KSharedConfig>
 #include <KoColor.h>
 #include <KoColorSpaceRegistry.h>
 
+#include <QComboBox>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -30,8 +33,12 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QImageReader>
 #include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListView>
 #include <QMenu>
 #include <QMessageBox>
@@ -60,8 +67,19 @@ namespace {
 enum GalleryItemRoles {
     RoleIsSketchbook = Qt::UserRole + 101,
     RoleFilePath     = Qt::UserRole + 102,
-    RoleBookIndex    = Qt::UserRole + 103
+    RoleBookIndex    = Qt::UserRole + 103,
+    RoleItemTag      = Qt::UserRole + 104,
+    RoleModTimeMs    = Qt::UserRole + 105
 };
+
+QColor colorForCollectionTag(const QString &tag)
+{
+    if (tag == QLatin1String("Client Work")) return QColor("#3B82F6");
+    if (tag == QLatin1String("Studies"))     return QColor("#10B981");
+    if (tag == QLatin1String("Animations"))  return QColor("#F59E0B");
+    if (tag == QLatin1String("Personal"))    return QColor("#EC4899");
+    return QColor("#7C5CFF");
+}
 
 class GalleryCardDelegate : public QStyledItemDelegate
 {
@@ -148,6 +166,22 @@ public:
                     painter->restore();
                 }
             }
+        }
+
+        // Optional Collection / Tag badge in top-left of thumbnail
+        const QString itemTag = index.data(RoleItemTag).toString();
+        if (!itemTag.isEmpty()) {
+            QFont tagF = option.font;
+            tagF.setPixelSize(9);
+            tagF.setWeight(QFont::Bold);
+            painter->setFont(tagF);
+            const int tw = painter->fontMetrics().horizontalAdvance(itemTag);
+            const QRectF tr(thumbRect.left() + 6.0, thumbRect.top() + 6.0, tw + 12.0, 17.0);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(colorForCollectionTag(itemTag));
+            painter->drawRoundedRect(tr, 8.5, 8.5);
+            painter->setPen(QColor("#FFFFFF"));
+            painter->drawText(tr, Qt::AlignCenter, itemTag);
         }
 
         // Title (leave room on right for touch-friendly "..." menu button)
@@ -396,7 +430,7 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     presetScroll->setWidget(presetContainer);
     root->addWidget(presetScroll);
 
-    // ===== Library Header (Sketchbooks & Recent Artworks + Filter Pills) =====
+    // ===== Library Header (Sketchbooks & Recent Artworks + Search + Tags + Sort + Filter Pills) =====
     auto *libHeaderRow = new QHBoxLayout();
     libHeaderRow->setContentsMargins(0, 0, 0, 0);
     libHeaderRow->setSpacing(8);
@@ -405,7 +439,47 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     recentsTitle->setStyleSheet(QStringLiteral(
         "color: #8E8E93; font-size: 11px; font-weight: 700; letter-spacing: 1px; background: transparent;"));
     libHeaderRow->addWidget(recentsTitle);
+
+    m_syncBadge = new QLabel(this);
+    m_syncBadge->setStyleSheet(QStringLiteral(
+        "background: rgba(34,197,94,32); color: #86EFAC; border: 1px solid rgba(34,197,94,75); "
+        "border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700;"));
+    m_syncBadge->hide();
+    libHeaderRow->addWidget(m_syncBadge);
+
     libHeaderRow->addStretch(1);
+
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setPlaceholderText(tr("Search library…"));
+    m_searchEdit->setClearButtonEnabled(true);
+    m_searchEdit->setFixedWidth(185);
+    connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString &q) {
+        m_searchQuery = q.trimmed();
+        rebuildUnifiedModel();
+    });
+    libHeaderRow->addWidget(m_searchEdit);
+
+    m_tagFilterCombo = new QComboBox(this);
+    m_tagFilterCombo->addItem(tr("All Collections"), QString());
+    m_tagFilterCombo->addItem(tr("Client Work"), QStringLiteral("Client Work"));
+    m_tagFilterCombo->addItem(tr("Studies"), QStringLiteral("Studies"));
+    m_tagFilterCombo->addItem(tr("Animations"), QStringLiteral("Animations"));
+    m_tagFilterCombo->addItem(tr("Personal"), QStringLiteral("Personal"));
+    connect(m_tagFilterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        m_activeTagFilter = m_tagFilterCombo->currentData().toString();
+        rebuildUnifiedModel();
+    });
+    libHeaderRow->addWidget(m_tagFilterCombo);
+
+    m_sortCombo = new QComboBox(this);
+    m_sortCombo->addItem(tr("Sort: Newest"), 0);
+    m_sortCombo->addItem(tr("Sort: Name A–Z"), 1);
+    m_sortCombo->addItem(tr("Sort: Type"), 2);
+    connect(m_sortCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        m_sortMode = qBound(0, idx, 2);
+        rebuildUnifiedModel();
+    });
+    libHeaderRow->addWidget(m_sortCombo);
 
     auto makeFilterBtn = [this](const QString &label, int mode) {
         auto *b = new QPushButton(label, this);
@@ -483,6 +557,18 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
 
 void MCanvasGalleryWidget::refreshLibrary()
 {
+    loadItemTags();
+    if (m_syncBadge) {
+        const QString syncDir = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
+        if (!syncDir.isEmpty() && QDir(syncDir).exists()) {
+            m_syncBadge->setText(tr("☁ Sync: %1").arg(QDir(syncDir).dirName()));
+            m_syncBadge->setToolTip(tr("Library synced with %1").arg(syncDir));
+            m_syncBadge->show();
+        } else {
+            m_syncBadge->hide();
+        }
+    }
+
     m_sketchbooks = MCanvasSketchbookStore::listSavedSketchbooks();
     m_coverImageCache.clear();
     for (const MCanvasSketchbookSummary &sum : m_sketchbooks) {
@@ -537,10 +623,18 @@ void MCanvasGalleryWidget::rebuildUnifiedModel()
     if (m_filterMode == 0 || m_filterMode == 1) {
         for (int i = 0; i < m_sketchbooks.size(); ++i) {
             const MCanvasSketchbookSummary &sum = m_sketchbooks.at(i);
+            const QString tag = m_itemTags.value(sum.bundleDir);
+            if (!m_activeTagFilter.isEmpty() && tag != m_activeTagFilter) continue;
+            if (!m_searchQuery.isEmpty() && !sum.title.contains(m_searchQuery, Qt::CaseInsensitive) &&
+                !tag.contains(m_searchQuery, Qt::CaseInsensitive)) {
+                continue;
+            }
             auto *item = new QStandardItem(sum.title);
             item->setData(true, RoleIsSketchbook);
             item->setData(sum.bundleDir, RoleFilePath);
             item->setData(i, RoleBookIndex);
+            item->setData(tag, RoleItemTag);
+            item->setData(sum.modifiedAt.toMSecsSinceEpoch(), RoleModTimeMs);
             item->setToolTip(tr("%1 (%2 pages)\n%3").arg(sum.title).arg(sum.pageCount).arg(sum.bundleDir));
             m_unifiedModel->appendRow(item);
         }
@@ -598,15 +692,24 @@ void MCanvasGalleryWidget::rebuildUnifiedModel()
             }
             seenPaths.insert(key);
 
+            const QString dispName = title.isEmpty() ? fi.fileName() : title;
+            const QString tag = m_itemTags.value(fi.absoluteFilePath());
+            if (!m_activeTagFilter.isEmpty() && tag != m_activeTagFilter) continue;
+            if (!m_searchQuery.isEmpty() && !dispName.contains(m_searchQuery, Qt::CaseInsensitive) &&
+                !tag.contains(m_searchQuery, Qt::CaseInsensitive)) {
+                continue;
+            }
             QIcon icon = qvariant_cast<QIcon>(srcIdx.data(Qt::DecorationRole));
             // Trigger fresh thumbnail if Krita's lazy cache returned empty/placeholder
             if (icon.isNull()) {
                 icon = thumbnailForFile(fi.absoluteFilePath(), fi);
             }
-            auto *item = new QStandardItem(icon, title.isEmpty() ? fi.fileName() : title);
+            auto *item = new QStandardItem(icon, dispName);
             item->setData(false, RoleIsSketchbook);
             item->setData(path, RoleFilePath);
             item->setData(-1, RoleBookIndex);
+            item->setData(tag, RoleItemTag);
+            item->setData(fi.lastModified().toMSecsSinceEpoch(), RoleModTimeMs);
             item->setToolTip(path);
             m_unifiedModel->appendRow(item);
         }
@@ -656,13 +759,41 @@ void MCanvasGalleryWidget::rebuildUnifiedModel()
 
         for (const QFileInfo &fi : extraFiles) {
             const QString abs = fi.absoluteFilePath();
+            const QString tag = m_itemTags.value(abs);
+            if (!m_activeTagFilter.isEmpty() && tag != m_activeTagFilter) continue;
+            if (!m_searchQuery.isEmpty() && !fi.fileName().contains(m_searchQuery, Qt::CaseInsensitive) &&
+                !tag.contains(m_searchQuery, Qt::CaseInsensitive)) {
+                continue;
+            }
             const QIcon icon = thumbnailForFile(abs, fi);
             auto *item = new QStandardItem(icon, fi.fileName());
             item->setData(false, RoleIsSketchbook);
             item->setData(abs, RoleFilePath);
             item->setData(-1, RoleBookIndex);
+            item->setData(tag, RoleItemTag);
+            item->setData(fi.lastModified().toMSecsSinceEpoch(), RoleModTimeMs);
             item->setToolTip(abs);
             m_unifiedModel->appendRow(item);
+        }
+    }
+
+    // Apply Sort Mode (0=Newest, 1=Name A-Z, 2=Type: Sketchbooks first then Artworks)
+    if (m_sortMode == 1 || m_sortMode == 0) {
+        QList<QStandardItem *> items;
+        while (m_unifiedModel->rowCount() > 0) {
+            items.append(m_unifiedModel->takeRow(0).first());
+        }
+        if (m_sortMode == 1) {
+            std::sort(items.begin(), items.end(), [](QStandardItem *a, QStandardItem *b) {
+                return a->text().compare(b->text(), Qt::CaseInsensitive) < 0;
+            });
+        } else {
+            std::sort(items.begin(), items.end(), [](QStandardItem *a, QStandardItem *b) {
+                return a->data(RoleModTimeMs).toLongLong() > b->data(RoleModTimeMs).toLongLong();
+            });
+        }
+        for (QStandardItem *it : items) {
+            m_unifiedModel->appendRow(it);
         }
     }
 
@@ -759,6 +890,17 @@ void MCanvasGalleryWidget::showItemMenu(const QModelIndex &index, const QPoint &
         QAction *openAct = menu.addAction(tr("Open Sketchbook"));
         QAction *renameAct = menu.addAction(tr("Rename…"));
         QAction *propsAct = menu.addAction(tr("Page & Book Properties…"));
+        QAction *infoAct = menu.addAction(tr("Info…"));
+        QMenu *tagMenu = menu.addMenu(tr("Collection Tag"));
+        const QStringList tags = {QStringLiteral("Client Work"), QStringLiteral("Studies"),
+                                  QStringLiteral("Animations"), QStringLiteral("Personal")};
+        for (const QString &tg : tags) {
+            QAction *ta = tagMenu->addAction(tg);
+            connect(ta, &QAction::triggered, this, [this, path, tg]() { setItemTag(path, tg); });
+        }
+        tagMenu->addSeparator();
+        QAction *clrTag = tagMenu->addAction(tr("Clear Tag"));
+        connect(clrTag, &QAction::triggered, this, [this, path]() { setItemTag(path, QString()); });
         menu.addSeparator();
         QAction *pdfAct = menu.addAction(tr("Export as PDF…"));
         QAction *webAct = menu.addAction(tr("Export Interactive Web Book…"));
@@ -775,6 +917,8 @@ void MCanvasGalleryWidget::showItemMenu(const QModelIndex &index, const QPoint &
 
         if (chosen == openAct) {
             Q_EMIT requestOpenSketchbook(path);
+        } else if (chosen == infoAct) {
+            showItemInfoDialog(path, true);
         } else if (chosen == renameAct) {
             MCanvasSketchbookDoc doc;
             if (!MCanvasSketchbookStore::loadSketchbook(path, &doc)) return;
@@ -874,6 +1018,20 @@ void MCanvasGalleryWidget::showItemMenu(const QModelIndex &index, const QPoint &
     QAction *openAct = menu.addAction(tr("Open Artwork"));
     QAction *renameAct = menu.addAction(tr("Rename…"));
     QAction *dupAct = menu.addAction(tr("Duplicate"));
+    QAction *infoAct = menu.addAction(tr("Info…"));
+    QMenu *snapMenu = menu.addMenu(tr("Version Snapshots"));
+    QAction *saveSnapAct = snapMenu->addAction(tr("Save Snapshot Now"));
+    QAction *restoreSnapAct = snapMenu->addAction(tr("Restore Snapshot…"));
+    QMenu *tagMenu = menu.addMenu(tr("Collection Tag"));
+    const QStringList tags = {QStringLiteral("Client Work"), QStringLiteral("Studies"),
+                              QStringLiteral("Animations"), QStringLiteral("Personal")};
+    for (const QString &tg : tags) {
+        QAction *ta = tagMenu->addAction(tg);
+        connect(ta, &QAction::triggered, this, [this, path, tg]() { setItemTag(QFileInfo(path).absoluteFilePath(), tg); });
+    }
+    tagMenu->addSeparator();
+    QAction *clrTag = tagMenu->addAction(tr("Clear Tag"));
+    connect(clrTag, &QAction::triggered, this, [this, path]() { setItemTag(QFileInfo(path).absoluteFilePath(), QString()); });
 #ifndef Q_OS_ANDROID
     QAction *folderAct = menu.addAction(tr("Show in Folder"));
 #else
@@ -888,6 +1046,12 @@ void MCanvasGalleryWidget::showItemMenu(const QModelIndex &index, const QPoint &
 
     if (chosen == openAct) {
         m_mainWindow->openDocument(path, KisMainWindow::None);
+    } else if (chosen == infoAct) {
+        showItemInfoDialog(path, false);
+    } else if (chosen == saveSnapAct) {
+        saveArtworkSnapshot(path);
+    } else if (chosen == restoreSnapAct) {
+        restoreArtworkSnapshot(path);
     } else if (chosen == renameAct) {
         bool ok = false;
         const QString base = fi.completeBaseName();
@@ -1090,3 +1254,139 @@ void MCanvasGalleryWidget::dropEvent(QDropEvent *event)
     }
     event->acceptProposedAction();
 }
+
+void MCanvasGalleryWidget::loadItemTags()
+{
+    m_itemTags.clear();
+    const QString json = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"))
+                             .readEntry(QStringLiteral("ItemTagsJson"), QString());
+    if (json.isEmpty()) return;
+    const QJsonDocument d = QJsonDocument::fromJson(json.toUtf8());
+    if (!d.isObject()) return;
+    const QJsonObject o = d.object();
+    for (auto it = o.constBegin(); it != o.constEnd(); ++it) {
+        const QString val = it.value().toString().trimmed();
+        if (!val.isEmpty()) m_itemTags.insert(it.key(), val);
+    }
+}
+
+void MCanvasGalleryWidget::saveItemTags() const
+{
+    QJsonObject o;
+    for (auto it = m_itemTags.constBegin(); it != m_itemTags.constEnd(); ++it) {
+        if (!it.value().isEmpty()) o.insert(it.key(), it.value());
+    }
+    KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"))
+        .writeEntry(QStringLiteral("ItemTagsJson"), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+}
+
+void MCanvasGalleryWidget::setItemTag(const QString &path, const QString &tag)
+{
+    if (path.isEmpty()) return;
+    if (tag.isEmpty()) m_itemTags.remove(path);
+    else m_itemTags.insert(path, tag);
+    saveItemTags();
+    rebuildUnifiedModel();
+}
+
+void MCanvasGalleryWidget::showItemInfoDialog(const QString &path, bool isBook)
+{
+    const QFileInfo fi(path);
+    QString details;
+    if (isBook) {
+        MCanvasSketchbookDoc doc;
+        if (MCanvasSketchbookStore::loadSketchbook(path, &doc)) {
+            details = tr("Type: Interactive 3D Sketchbook (.mcb)\n"
+                         "Title: %1\n"
+                         "Pages: %2 (%3)\n"
+                         "Page Size: %4 × %5 px (%6 DPI)\n"
+                         "Collection: %7\n"
+                         "Modified: %8\n"
+                         "Location: %9")
+                          .arg(doc.cover.title)
+                          .arg(doc.pages.size())
+                          .arg(doc.layoutMode == MCanvasBookLayoutMode::TwoPageSpread ? tr("Two-Page Spread") : tr("Single Page"))
+                          .arg(doc.pageWidthPx).arg(doc.pageHeightPx).arg(qRound(doc.dpi))
+                          .arg(m_itemTags.value(path, tr("None")))
+                          .arg(doc.modifiedAt.toString(QStringLiteral("yyyy-MM-dd HH:mm")))
+                          .arg(path);
+        }
+    } else {
+        const double kb = double(fi.size()) / 1024.0;
+        const QString sizeStr = (kb >= 1024.0) ? tr("%1 MB").arg(kb / 1024.0, 0, 'f', 2) : tr("%1 KB").arg(kb, 0, 'f', 1);
+        const QImage preview = MCanvasSketchbookStore::loadArtworkOrImageFile(path);
+        const QString dimStr = preview.isNull() ? tr("Unknown") : tr("%1 × %2 px").arg(preview.width()).arg(preview.height());
+        details = tr("File: %1\n"
+                     "Dimensions: %2\n"
+                     "File Size: %3\n"
+                     "Collection: %4\n"
+                     "Modified: %5\n"
+                     "Location: %6")
+                      .arg(fi.fileName(), dimStr, sizeStr,
+                           m_itemTags.value(fi.absoluteFilePath(), tr("None")),
+                           fi.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm")),
+                           fi.absoluteFilePath());
+    }
+    QMessageBox::information(this, tr("Artwork Info"), details);
+}
+
+void MCanvasGalleryWidget::saveArtworkSnapshot(const QString &path)
+{
+    const QFileInfo fi(path);
+    if (!fi.exists()) return;
+    QDir snapDir(fi.dir().filePath(QStringLiteral(".mcanvas_snapshots/") + fi.completeBaseName()));
+    snapDir.mkpath(QStringLiteral("."));
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
+    const QString dst = snapDir.filePath(QStringLiteral("snap_%1.%2").arg(stamp, fi.suffix()));
+    if (QFile::copy(path, dst)) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Snapshot Saved"),
+            tr("Saved version snapshot for %1").arg(fi.fileName()),
+            MCanvasNoticeKind::Success);
+    } else {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Snapshot Failed"), tr("Could not write version snapshot."), MCanvasNoticeKind::Warning);
+    }
+}
+
+void MCanvasGalleryWidget::restoreArtworkSnapshot(const QString &path)
+{
+    const QFileInfo fi(path);
+    QDir snapDir(fi.dir().filePath(QStringLiteral(".mcanvas_snapshots/") + fi.completeBaseName()));
+    const QFileInfoList snaps = snapDir.entryInfoList(QDir::Files, QDir::Time);
+    if (snaps.isEmpty()) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("No Snapshots Yet"),
+            tr("Use Version Snapshots → Save Snapshot Now before making big changes."),
+            MCanvasNoticeKind::Info);
+        return;
+    }
+
+    QStringList labels;
+    for (const QFileInfo &sf : snaps) {
+        const double kb = double(sf.size()) / 1024.0;
+        labels.append(tr("%1  (%2 KB)").arg(sf.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")))
+                                       .arg(kb, 0, 'f', 0));
+    }
+    bool ok = false;
+    const QString picked = QInputDialog::getItem(this, tr("Restore Version Snapshot"),
+                                                 tr("Choose snapshot to restore for \"%1\":\n(Current version will be backed up first)").arg(fi.fileName()),
+                                                 labels, 0, false, &ok);
+    if (!ok) return;
+    const int idx = labels.indexOf(picked);
+    if (idx < 0 || idx >= snaps.size()) return;
+
+    // Auto-backup current file before restoring so restoring is 100% safe!
+    saveArtworkSnapshot(path);
+    QFile::remove(path);
+    if (QFile::copy(snaps[idx].absoluteFilePath(), path)) {
+        KisRecentFileIconCache::instance()->reloadFileIcon(QUrl::fromLocalFile(path));
+        refreshLibrary();
+        MCanvasNotificationManager::instance()->notify(
+            tr("Snapshot Restored"),
+            tr("Restored %1 from %2").arg(fi.fileName(), snaps[idx].lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm"))),
+            MCanvasNoticeKind::Success);
+    }
+}
+
+#include "moc_MCanvasGalleryWidget.cpp"

@@ -16,7 +16,9 @@
 #include <QWidget>
 
 class KisMainWindow;
+class QComboBox;
 class QLabel;
+class QLineEdit;
 class QListView;
 class QModelIndex;
 class QPushButton;
@@ -68,7 +70,22 @@ private:
     QPushButton *m_filterAllBtn {nullptr};
     QPushButton *m_filterBooksBtn {nullptr};
     QPushButton *m_filterArtBtn {nullptr};
+    QLineEdit *m_searchEdit {nullptr};
+    QComboBox *m_tagFilterCombo {nullptr};
+    QComboBox *m_sortCombo {nullptr};
+    QLabel *m_syncBadge {nullptr};
     int m_filterMode {0}; // 0=All, 1=Sketchbooks, 2=Artworks
+    QString m_searchQuery;
+    QString m_activeTagFilter;
+    int m_sortMode {0}; // 0=Newest, 1=Name A-Z, 2=Type
+    QHash<QString, QString> m_itemTags;
+
+    void loadItemTags();
+    void saveItemTags() const;
+    void setItemTag(const QString &path, const QString &tag);
+    void showItemInfoDialog(const QString &path, bool isBook);
+    void saveArtworkSnapshot(const QString &path);
+    void restoreArtworkSnapshot(const QString &path);
 
     QList<MCanvasSketchbookSummary> m_sketchbooks;
     QHash<QString, QImage> m_coverImageCache;
