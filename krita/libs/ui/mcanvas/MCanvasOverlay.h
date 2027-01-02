@@ -110,7 +110,12 @@ private Q_SLOTS:
     void openRadialMenuAtCursor();
     void executeRadialAction(const QString &actionId);
     void applyWorkspacePreset(const QString &presetId);
-    void exportSocialTimelapse();
+    void exportSocialTimelapse(const QString &preselectedDir = QString());
+    void startStudioRecording(bool liveScreenMode);
+    void togglePauseStudioRecording();
+    void stopStudioRecording();
+    void captureStudioRecordingFrame();
+    void openQuickExportSheet();
     void openOnionSkinMenu();
     void openDocumentPageProperties();
     void openSketchbookPageInStudio(const MCanvasSketchbookDoc &bookDoc,
@@ -139,6 +144,8 @@ private:
     void buildBottomContextPill();
     void buildTimelineDrawer();
     void buildPureCanvasRestorePill();
+    void buildRecorderHudPill();
+    QString recordingsRootDir() const;
 
     // Continuous anywhere-along-border docking helpers
     static bool isHorizontalEdge(HudDockEdge edge);
@@ -279,6 +286,25 @@ private:
     // Contextual bottom icon pill & pure-canvas restore pill
     QFrame *m_bottomPill {nullptr};
     QToolButton *m_restoreHudBtn {nullptr};
+
+    // Unified mCanvas Studio Recorder (Canvas Timelapse & Live Screen Recording)
+    QFrame *m_recPill {nullptr};
+    QLabel *m_recDot {nullptr};
+    QLabel *m_recStatusLbl {nullptr};
+    QToolButton *m_recPauseBtn {nullptr};
+    QToolButton *m_recStopBtn {nullptr};
+    QTimer *m_recTimer {nullptr};
+    QElapsedTimer m_recElapsed;
+    qint64 m_recAccumulatedMs {0};
+    bool m_recActive {false};
+    bool m_recPaused {false};
+    bool m_recLiveScreenMode {false};
+    bool m_recPulseOn {true};
+    int m_recFrameCount {0};
+    int m_recTickCounter {0};
+    qint64 m_recLastUndoCount {-1};
+    QByteArray m_recLastFrameHash;
+    QString m_recSessionDir;
 
     // Dedicated Bottom Animation Drawer (Timeline <-> Curves switch, vertically resizable, active layer only)
     QFrame *m_timelineDrawer {nullptr};

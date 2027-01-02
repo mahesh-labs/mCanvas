@@ -8,8 +8,9 @@
 
 #include <kis_config.h>
 
-#include <QString>
 #include <QDir>
+#include <QStandardPaths>
+#include <QString>
 
 namespace
 {
@@ -39,12 +40,14 @@ RecorderConfig::~RecorderConfig()
 
 QString RecorderConfig::snapshotDirectory() const
 {
-    // On Android, there's no user-visible directory we can write to, so we
-    // default to nothing here.
 #ifdef Q_OS_ANDROID
-    const QString defaultValue;
+    QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (base.isEmpty()) base = QDir::homePath();
+    const QString defaultValue = base + QStringLiteral("/recordings");
 #else
-    const QString &defaultValue = defaultSnapshotDirectory;
+    QString base = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (base.isEmpty()) base = QDir::homePath();
+    const QString defaultValue = base + QStringLiteral("/mCanvas/Recordings");
 #endif
     return config->readEntry(keySnapshotDirectory, defaultValue);
 }

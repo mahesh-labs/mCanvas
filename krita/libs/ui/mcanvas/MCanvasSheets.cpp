@@ -254,10 +254,30 @@ QWidget *MCanvasActionsSheet::buildFileTab(bool autoSaveEnabled, int autoSaveInt
     layout->addWidget(createActionRow(tr("Save Now"), QStringLiteral("file_save")));
     layout->addWidget(createActionRow(tr("Save As…"), QStringLiteral("file_save_as")));
     layout->addWidget(createActionRow(tr("Export Image…"), QStringLiteral("file_export_file")));
+    layout->addWidget(createCustomRow(
+        tr("Quick Export & Share (PNG / Social JPG / Copy)…"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestQuickExportSheet();
+        }));
     layout->addWidget(createActionRow(tr("Export PDF…"), QStringLiteral("file_export_pdf")));
     layout->addWidget(createActionRow(tr("Render Animation…"), QStringLiteral("render_animation")));
+
+    layout->addWidget(makeSectionLabel(tr("Studio Recorder"), container));
     layout->addWidget(createCustomRow(
-        tr("Export Social Timelapse (16:9 / 9:16)…"),
+        tr("● Record Canvas Timelapse (Clean Strokes)"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestStartTimelapseRecording();
+        }));
+    layout->addWidget(createCustomRow(
+        tr("● Record Live Screen (Real-Time Window)"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestStartScreenRecording();
+        }));
+    layout->addWidget(createCustomRow(
+        tr("Export Recorded Timelapse / Video (16:9 / 9:16)…"),
         [this]() {
             Q_EMIT requestClosePopover();
             Q_EMIT requestExportSocialTimelapse();

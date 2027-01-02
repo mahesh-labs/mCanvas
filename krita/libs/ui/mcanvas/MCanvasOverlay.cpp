@@ -70,8 +70,11 @@
 #include <QAction>
 #include <QApplication>
 #include <QBoxLayout>
+#include <QCheckBox>
+#include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QCursor>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -341,6 +344,7 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
     buildBottomContextPill();
     buildTimelineDrawer();
     buildPureCanvasRestorePill();
+    buildRecorderHudPill();
 
     // Cross-platform In-App Toast & Popup Notification Host + Updater hook
     m_toastHost = new MCanvasToastHost(m_mainWindow);
@@ -590,7 +594,16 @@ void MCanvasOverlay::buildTopPills()
         connect(sheet, &MCanvasActionsSheet::requestSwitchToClassicUI, this, [this]() {
             setMinimalMode(false);
         });
-        connect(sheet, &MCanvasActionsSheet::requestExportSocialTimelapse, this, &MCanvasOverlay::exportSocialTimelapse);
+        connect(sheet, &MCanvasActionsSheet::requestExportSocialTimelapse, this, [this]() {
+            exportSocialTimelapse(QString());
+        });
+        connect(sheet, &MCanvasActionsSheet::requestStartTimelapseRecording, this, [this]() {
+            startStudioRecording(false);
+        });
+        connect(sheet, &MCanvasActionsSheet::requestStartScreenRecording, this, [this]() {
+            startStudioRecording(true);
+        });
+        connect(sheet, &MCanvasActionsSheet::requestQuickExportSheet, this, &MCanvasOverlay::openQuickExportSheet);
         connect(sheet, &MCanvasActionsSheet::requestToggleReferenceWindow, this, &MCanvasOverlay::toggleReferenceWindow);
         connect(sheet, &MCanvasActionsSheet::requestToggleGrayscaleCheck, this, &MCanvasOverlay::toggleGrayscaleValueCheck);
         connect(sheet, &MCanvasActionsSheet::requestOpenRadialMenu, this, &MCanvasOverlay::openRadialMenuAtCursor);
@@ -685,9 +698,20 @@ void MCanvasOverlay::buildTopPills()
         if (QAction *exportAct = findAction(QStringLiteral("file_export_file"))) {
             menu.addAction(exportAct);
         }
+        QAction *quickExpAct = menu.addAction(tr("Quick Export & Share (PNG / JPG / Copy)…"));
+        connect(quickExpAct, &QAction::triggered, this, &MCanvasOverlay::openQuickExportSheet);
         menu.addSeparator();
         QAction *pagePropsAct = menu.addAction(tr("Page Properties (Paper, Guides & Size)…"));
         connect(pagePropsAct, &QAction::triggered, this, &MCanvasOverlay::openDocumentPageProperties);
+        if (m_recActive) {
+            QAction *stopRecAct = menu.addAction(tr("■ Stop Recording & Export…"));
+            connect(stopRecAct, &QAction::triggered, this, &MCanvasOverlay::stopStudioRecording);
+        } else {
+            QAction *tlRecAct = menu.addAction(tr("● Record Canvas Timelapse"));
+            connect(tlRecAct, &QAction::triggered, this, [this]() { startStudioRecording(false); });
+            QAction *scrRecAct = menu.addAction(tr("● Record Live Screen"));
+            connect(scrRecAct, &QAction::triggered, this, [this]() { startStudioRecording(true); });
+        }
         menu.addSeparator();
         const QList<QPointer<KisView>> views = KisPart::instance()->views();
         for (const QPointer<KisView> &v : views) {
@@ -2528,6 +2552,14 @@ void MCanvasOverlay::updateGeometry()
     m_winControlsPill->move(qMax(margin, w - m_winControlsPill->width() - margin), margin);
 #endif
 
+    // 1b. Floating Studio Recorder Pill anchors cleanly at Top-Center while recording
+    if (m_recPill && m_recPill->isVisible()) {
+        m_recPill->adjustSize();
+        const int rx = qBound(margin, (w - m_recPill->width()) / 2, qMax(margin, w - m_recPill->width() - margin));
+        m_recPill->move(rx, margin);
+        m_recPill->raise();
+    }
+
     // 2. Bottom Animation Drawer (Timeline & Curves share the exact same resizable height)
     if (m_timelineDrawer->isVisible()) {
         const int minH = 128;
@@ -2995,57 +3027,306 @@ void MCanvasOverlay::openOnionSkinMenu()
     menu.exec(m_onionSkinBtn->mapToGlobal(QPoint(0, -menu.sizeHint().height() - 4)));
 }
 
-void MCanvasOverlay::exportSocialTimelapse()
+QString MCanvasOverlay::recordingsRootDir() const
+{
+    const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
+    QDir recDir;
+    if (!customSync.isEmpty()) {
+        recDir = QDir(QDir(customSync).filePath(QStringLiteral("Recordings")));
+    } else {
+#ifdef Q_OS_ANDROID
+        QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (base.isEmpty()) base = QDir::homePath();
+        recDir = QDir(base + QStringLiteral("/recordings"));
+#else
+        QString base = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+        if (base.isEmpty()) base = QDir::homePath();
+        recDir = QDir(base + QStringLiteral("/mCanvas/Recordings"));
+#endif
+    }
+    if (!recDir.exists()) {
+        recDir.mkpath(QStringLiteral("."));
+    }
+    return recDir.absolutePath();
+}
+
+void MCanvasOverlay::buildRecorderHudPill()
+{
+    m_recPill = new QFrame(m_mainWindow);
+    m_recPill->setObjectName(QStringLiteral("mcanvasHudPill"));
+    m_recPill->setStyleSheet(QStringLiteral(
+        "QFrame#mcanvasHudPill { background-color: rgba(24, 18, 22, 236); "
+        "border: 1px solid rgba(239, 68, 68, 160); border-radius: 18px; }"));
+    auto *lay = new QHBoxLayout(m_recPill);
+    lay->setContentsMargins(12, 6, 8, 6);
+    lay->setSpacing(8);
+    lay->setSizeConstraint(QLayout::SetFixedSize);
+
+    m_recDot = new QLabel(m_recPill);
+    m_recDot->setFixedSize(10, 10);
+    m_recDot->setStyleSheet(QStringLiteral("background-color: #EF4444; border-radius: 5px; border: none;"));
+    lay->addWidget(m_recDot);
+
+    m_recStatusLbl = new QLabel(tr("REC 00:00"), m_recPill);
+    m_recStatusLbl->setStyleSheet(QStringLiteral(
+        "color: #FFFFFF; font-size: 12px; font-weight: 700; background: transparent; border: none;"));
+    lay->addWidget(m_recStatusLbl);
+
+    m_recPauseBtn = new QToolButton(m_recPill);
+    m_recPauseBtn->setText(QStringLiteral("⏸"));
+    m_recPauseBtn->setToolTip(tr("Pause / Resume Recording"));
+    m_recPauseBtn->setFixedSize(26, 26);
+    m_recPauseBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: rgba(255,255,255,22); color: #FFFFFF; border: none; border-radius: 13px; font-size: 12px; }"
+        "QToolButton:hover { background: rgba(255,255,255,44); }"));
+    connect(m_recPauseBtn, &QToolButton::clicked, this, &MCanvasOverlay::togglePauseStudioRecording);
+    lay->addWidget(m_recPauseBtn);
+
+    m_recStopBtn = new QToolButton(m_recPill);
+    m_recStopBtn->setText(QStringLiteral("■"));
+    m_recStopBtn->setToolTip(tr("Stop Recording & Export MP4"));
+    m_recStopBtn->setFixedSize(26, 26);
+    m_recStopBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: #EF4444; color: #FFFFFF; border: none; border-radius: 13px; font-size: 12px; }"
+        "QToolButton:hover { background: #DC2626; }"));
+    connect(m_recStopBtn, &QToolButton::clicked, this, &MCanvasOverlay::stopStudioRecording);
+    lay->addWidget(m_recStopBtn);
+
+    m_recPill->hide();
+
+    m_recTimer = new QTimer(this);
+    connect(m_recTimer, &QTimer::timeout, this, &MCanvasOverlay::captureStudioRecordingFrame);
+}
+
+void MCanvasOverlay::startStudioRecording(bool liveScreenMode)
+{
+    if (m_recActive) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Already Recording"),
+            tr("Stop the current recording first using the red pill at top-center."),
+            MCanvasNoticeKind::Info);
+        return;
+    }
+    if (!liveScreenMode && (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->document())) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Open a Canvas First"),
+            tr("Open or create a canvas to record a clean canvas timelapse, or choose Live Screen Recording."),
+            MCanvasNoticeKind::Warning);
+        return;
+    }
+
+    QString prefix = liveScreenMode ? QStringLiteral("Screen") : QStringLiteral("Timelapse");
+    if (!liveScreenMode && m_mainWindow->activeView() && m_mainWindow->activeView()->document()) {
+        const QString stem = sanitizeFileName(m_mainWindow->activeView()->document()->caption());
+        if (!stem.isEmpty()) prefix = stem;
+    }
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"));
+    m_recSessionDir = QDir(recordingsRootDir()).filePath(QStringLiteral("%1_%2").arg(prefix, stamp));
+    QDir().mkpath(m_recSessionDir);
+
+    m_recActive = true;
+    m_recPaused = false;
+    m_recLiveScreenMode = liveScreenMode;
+    m_recPulseOn = true;
+    m_recFrameCount = 0;
+    m_recTickCounter = 0;
+    m_recAccumulatedMs = 0;
+    m_recLastUndoCount = -1;
+    m_recLastFrameHash.clear();
+    m_recElapsed.start();
+
+    if (m_recPauseBtn) m_recPauseBtn->setText(QStringLiteral("⏸"));
+    if (m_recStatusLbl) {
+        m_recStatusLbl->setText(liveScreenMode ? tr("SCREEN  00:00") : tr("TIMELAPSE  00:00  (0f)"));
+    }
+    if (m_recPill) {
+        m_recPill->show();
+        m_recPill->raise();
+    }
+    updateGeometry();
+
+    // Screen mode captures at ~12 fps (83ms); Canvas Timelapse polls at 500ms and captures whenever strokes finish
+    m_recTimer->start(liveScreenMode ? 83 : 500);
+    // Capture initial frame 0 right away!
+    captureStudioRecordingFrame();
+
+    MCanvasNotificationManager::instance()->notify(
+        liveScreenMode ? tr("Live Screen Recording Started") : tr("Canvas Timelapse Started"),
+        liveScreenMode ? tr("Recording mCanvas window in real time. Tap ■ at top-center to export MP4.")
+                       : tr("Recording clean canvas strokes (no UI clutter). Tap ■ at top-center to export MP4."),
+        MCanvasNoticeKind::Success);
+}
+
+void MCanvasOverlay::togglePauseStudioRecording()
+{
+    if (!m_recActive) return;
+    m_recPaused = !m_recPaused;
+    if (m_recPaused) {
+        m_recAccumulatedMs += m_recElapsed.elapsed();
+        if (m_recPauseBtn) m_recPauseBtn->setText(QStringLiteral("▶"));
+        if (m_recDot) m_recDot->setStyleSheet(QStringLiteral("background-color: #F59E0B; border-radius: 5px; border: none;"));
+    } else {
+        m_recElapsed.restart();
+        if (m_recPauseBtn) m_recPauseBtn->setText(QStringLiteral("⏸"));
+        if (m_recDot) m_recDot->setStyleSheet(QStringLiteral("background-color: #EF4444; border-radius: 5px; border: none;"));
+    }
+}
+
+void MCanvasOverlay::stopStudioRecording()
+{
+    if (!m_recActive) return;
+    // Capture one final crisp canvas frame before stopping timelapse so the finished stroke is guaranteed included
+    if (!m_recLiveScreenMode && !m_recPaused) {
+        m_recLastFrameHash.clear();
+        captureStudioRecordingFrame();
+    }
+
+    m_recTimer->stop();
+    m_recActive = false;
+    m_recPaused = false;
+    if (m_recPill) m_recPill->hide();
+
+    const QString finishedDir = m_recSessionDir;
+    const int frames = m_recFrameCount;
+    if (frames <= 0) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Recording Stopped"), tr("No frames were captured."), MCanvasNoticeKind::Info);
+        return;
+    }
+    exportSocialTimelapse(finishedDir);
+}
+
+void MCanvasOverlay::captureStudioRecordingFrame()
+{
+    if (!m_recActive || !m_mainWindow) return;
+
+    ++m_recTickCounter;
+    const qint64 elapsedMs = m_recAccumulatedMs + (m_recPaused ? 0 : m_recElapsed.elapsed());
+    const int totalSec = int(elapsedMs / 1000);
+    const int mm = totalSec / 60;
+    const int ss = totalSec % 60;
+
+    // Gentle 1Hz red dot pulse
+    const int pulseMod = m_recLiveScreenMode ? 6 : 1;
+    if (!m_recPaused && (m_recTickCounter % pulseMod == 0)) {
+        m_recPulseOn = !m_recPulseOn;
+        if (m_recDot) {
+            m_recDot->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 5px; border: none;")
+                .arg(m_recPulseOn ? QStringLiteral("#EF4444") : QStringLiteral("#7F1D1D")));
+        }
+    }
+    if (m_recStatusLbl) {
+        const QString timeStr = QStringLiteral("%1:%2").arg(mm, 2, 10, QLatin1Char('0')).arg(ss, 2, 10, QLatin1Char('0'));
+        m_recStatusLbl->setText(m_recPaused
+            ? tr("PAUSED  %1  (%2f)").arg(timeStr).arg(m_recFrameCount)
+            : (m_recLiveScreenMode
+                   ? tr("SCREEN  %1").arg(timeStr)
+                   : tr("TIMELAPSE  %1  (%2f)").arg(timeStr).arg(m_recFrameCount)));
+    }
+    if (m_recPaused) return;
+
+    QImage frameImg;
+    if (m_recLiveScreenMode) {
+        // Live real-time window capture (temporarily hide red pill? No, keep non-intrusive grab)
+        const QPixmap pm = m_mainWindow->grab();
+        if (pm.isNull()) return;
+        frameImg = pm.toImage();
+        if (frameImg.width() > 1920 || frameImg.height() > 1080) {
+            frameImg = frameImg.scaled(1920, 1080, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+    } else {
+        if (!m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) return;
+        KisDocument *doc = m_mainWindow->activeView()->document();
+        KisImageSP img = doc->image();
+        if (!img || !img->projection()) return;
+        // Skip capturing while user is actively mid-stroke or image is busy
+        if (QApplication::mouseButtons() != Qt::NoButton || !img->isIdle()) return;
+
+        // Fast change detection: hash a tiny 48x48 preview thumbnail to avoid saving duplicate frames when idle!
+        const QImage raw = img->projection()->convertToQImage(nullptr, img->bounds());
+        if (raw.isNull()) return;
+        const QImage thumb = raw.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                                 .convertToFormat(QImage::Format_RGB32);
+        const QByteArray hash = QCryptographicHash::hash(
+            QByteArray(reinterpret_cast<const char *>(thumb.constBits()), thumb.sizeInBytes()),
+            QCryptographicHash::Md5);
+        if (hash == m_recLastFrameHash && m_recFrameCount > 0) {
+            return;
+        }
+        m_recLastFrameHash = hash;
+        frameImg = raw;
+        if (frameImg.width() > 1920 || frameImg.height() > 1920) {
+            frameImg = frameImg.scaled(1920, 1920, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+    }
+
+    const QString fname = QStringLiteral("frame_%1.jpg").arg(m_recFrameCount, 6, 10, QLatin1Char('0'));
+    const QString outPath = QDir(m_recSessionDir).filePath(fname);
+    if (frameImg.save(outPath, "JPEG", 90)) {
+        ++m_recFrameCount;
+    }
+}
+
+void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
 {
     closePopover();
     const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
     if (ffmpeg.isEmpty()) {
         MCanvasNotificationManager::instance()->notify(
             tr("FFmpeg Not Found"),
-            tr("Install ffmpeg on your system PATH to export 16:9 / 9:16 social timelapses."),
+            tr("Install ffmpeg on your system PATH to export recorded timelapses & screen videos."),
             MCanvasNoticeKind::Warning);
         return;
     }
 
-    // Auto-discover latest Krita Recorder snapshot directory if available
+    // Auto-discover latest recording folder across mCanvas Recordings, Krita Recorder config, and legacy ~/KritaRecorder
+    QString detectedDir = preselectedDir.trimmed();
+    QStringList searchRoots;
+    searchRoots.append(recordingsRootDir());
     KConfigGroup recCfg = KSharedConfig::openConfig()->group(QString());
-    QString snapBase = recCfg.readEntry(QStringLiteral("recorder/snapshotdirectory"), QString());
-    if (snapBase.isEmpty()) {
-        snapBase = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
-    }
-    QString detectedDir;
-    QDir baseDir(snapBase);
-    if (baseDir.exists()) {
-        const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
-        for (const QFileInfo &sd : subdirs) {
-            QDir d(sd.absoluteFilePath());
-            if (!d.entryList({QStringLiteral("*.jpg"), QStringLiteral("*.png")}, QDir::Files).isEmpty()) {
-                detectedDir = sd.absoluteFilePath();
-                break;
+    const QString kritaRecDir = recCfg.readEntry(QStringLiteral("recorder/snapshotdirectory"), QString());
+    if (!kritaRecDir.isEmpty()) searchRoots.append(kritaRecDir);
+    searchRoots.append(QDir::home().filePath(QStringLiteral("KritaRecorder")));
+
+    if (detectedDir.isEmpty()) {
+        QDateTime newestTime;
+        for (const QString &rootPath : searchRoots) {
+            QDir baseDir(rootPath);
+            if (!baseDir.exists()) continue;
+            const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
+            for (const QFileInfo &sd : subdirs) {
+                QDir d(sd.absoluteFilePath());
+                if (!d.entryList({QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"), QStringLiteral("*.png")}, QDir::Files).isEmpty()) {
+                    if (!newestTime.isValid() || sd.lastModified() > newestTime) {
+                        newestTime = sd.lastModified();
+                        detectedDir = sd.absoluteFilePath();
+                    }
+                    break;
+                }
             }
         }
     }
 
     QDialog dlg(m_mainWindow);
-    dlg.setWindowTitle(tr("Social Timelapse Export (16:9 / 9:16)"));
-    dlg.setMinimumWidth(460);
+    dlg.setWindowTitle(tr("Export Recording / Social Timelapse"));
+    dlg.setMinimumWidth(480);
     auto *vLay = new QVBoxLayout(&dlg);
     vLay->setContentsMargins(20, 16, 20, 18);
     vLay->setSpacing(12);
 
-    auto *hint = new QLabel(tr("Export recorded painting frames as a ready-to-post MP4 for YouTube (16:9), Reels/TikTok/Shorts (9:16), or Square (1:1)."), &dlg);
+    auto *hint = new QLabel(tr("Export recorded canvas timelapse or screen capture as a crisp MP4 for YouTube (16:9), Reels/TikTok/Shorts (9:16), Square (1:1), or Native aspect."), &dlg);
     hint->setWordWrap(true);
     hint->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 12px; background: transparent;"));
     vLay->addWidget(hint);
 
     auto *dirRow = new QHBoxLayout();
     auto *dirEdit = new QLineEdit(detectedDir, &dlg);
-    dirEdit->setPlaceholderText(tr("Select Recorder snapshot folder containing .jpg/.png frames…"));
+    dirEdit->setPlaceholderText(tr("Select recording folder containing .jpg/.png frames…"));
     auto *browseBtn = new QPushButton(tr("Browse…"), &dlg);
     browseBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
     connect(browseBtn, &QPushButton::clicked, &dlg, [&]() {
-        const QString picked = QFileDialog::getExistingDirectory(&dlg, tr("Select Recorder Frames Folder"),
-                                                                 dirEdit->text().isEmpty() ? snapBase : dirEdit->text());
+        const QString picked = QFileDialog::getExistingDirectory(&dlg, tr("Select Recording Frames Folder"),
+                                                                 dirEdit->text().isEmpty() ? recordingsRootDir() : dirEdit->text());
         if (!picked.isEmpty()) dirEdit->setText(picked);
     });
     dirRow->addWidget(dirEdit, 1);
@@ -3053,21 +3334,34 @@ void MCanvasOverlay::exportSocialTimelapse()
     vLay->addLayout(dirRow);
 
     auto *aspectCombo = new QComboBox(&dlg);
+    aspectCombo->addItem(tr("Native Aspect (Keep Original Proportions)"), QSize(0, 0));
     aspectCombo->addItem(tr("9:16 Vertical — Reels / TikTok / Shorts (1080×1920)"), QSize(1080, 1920));
     aspectCombo->addItem(tr("16:9 Landscape — YouTube / X (1920×1080)"), QSize(1920, 1080));
     aspectCombo->addItem(tr("1:1 Square — Instagram Feed (1080×1080)"), QSize(1080, 1080));
+    aspectCombo->setCurrentIndex(m_recLiveScreenMode ? 0 : 2);
     vLay->addWidget(aspectCombo);
 
     auto *fpsRow = new QHBoxLayout();
-    auto *fpsLbl = new QLabel(tr("Frame Rate:"), &dlg);
+    fpsRow->addWidget(new QLabel(tr("Frame Rate:"), &dlg));
     auto *fpsCombo = new QComboBox(&dlg);
+    fpsCombo->addItem(tr("12 fps (Live Screen Real-Time)"), 12);
+    fpsCombo->addItem(tr("15 fps (Relaxed Timelapse)"), 15);
     fpsCombo->addItem(tr("24 fps (Cinema)"), 24);
-    fpsCombo->addItem(tr("30 fps (Standard)"), 30);
-    fpsCombo->addItem(tr("60 fps (Ultra Smooth)"), 60);
-    fpsCombo->setCurrentIndex(1);
-    fpsRow->addWidget(fpsLbl);
+    fpsCombo->addItem(tr("30 fps (Standard Social)"), 30);
+    fpsCombo->addItem(tr("60 fps (Ultra Fast)"), 60);
+    fpsCombo->setCurrentIndex(m_recLiveScreenMode ? 0 : 3);
     fpsRow->addWidget(fpsCombo, 1);
     vLay->addLayout(fpsRow);
+
+    auto *holdRow = new QHBoxLayout();
+    holdRow->addWidget(new QLabel(tr("Hold Final Frame:"), &dlg));
+    auto *holdCombo = new QComboBox(&dlg);
+    holdCombo->addItem(tr("No Hold (0s)"), 0.0);
+    holdCombo->addItem(tr("1.5 seconds"), 1.5);
+    holdCombo->addItem(tr("3.0 seconds (Recommended for Social)"), 3.0);
+    holdCombo->setCurrentIndex(m_recLiveScreenMode ? 0 : 1);
+    holdRow->addWidget(holdCombo, 1);
+    vLay->addLayout(holdRow);
 
     auto *btnRow = new QHBoxLayout();
     btnRow->addStretch(1);
@@ -3090,38 +3384,48 @@ void MCanvasOverlay::exportSocialTimelapse()
     if (frames.isEmpty()) {
         MCanvasNotificationManager::instance()->notify(
             tr("No Frames Found"),
-            tr("Enable the Recorder docker while painting, or choose a folder with image frames."),
+            tr("Start Canvas Timelapse or Live Screen Recording first, or choose a folder with image frames."),
             MCanvasNoticeKind::Warning);
         return;
     }
 
     const QSize outSz = aspectCombo->currentData().toSize();
     const int fps = fpsCombo->currentData().toInt();
+    const double holdSec = holdCombo->currentData().toDouble();
+    const QString tag = outSz.isEmpty() ? QStringLiteral("Native")
+                                        : QStringLiteral("%1x%2").arg(outSz.width()).arg(outSz.height());
     const QString defaultVid = QDir(QStandardPaths::writableLocation(QStandardPaths::MoviesLocation))
-                                   .filePath(QStringLiteral("mCanvas_Timelapse_%1x%2.mp4").arg(outSz.width()).arg(outSz.height()));
-    const QString outFile = QFileDialog::getSaveFileName(m_mainWindow, tr("Save Timelapse MP4"), defaultVid, tr("MP4 Video (*.mp4)"));
+                                   .filePath(QStringLiteral("mCanvas_Recording_%1.mp4").arg(tag));
+    const QString outFile = QFileDialog::getSaveFileName(m_mainWindow, tr("Save Recording MP4"), defaultVid, tr("MP4 Video (*.mp4)"));
     if (outFile.isEmpty()) return;
 
-    // Write ffmpeg concat file list so arbitrary Recorder filenames work reliably
+    // Write ffmpeg concat list (including final-frame hold & required trailing repeat line!)
     const QString listPath = QDir::temp().filePath(QStringLiteral("mcanvas_timelapse_list.txt"));
     {
         QFile lf(listPath);
         if (lf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             const double dur = 1.0 / double(qMax(1, fps));
-            for (const QString &fn : frames) {
-                QString p = fd.absoluteFilePath(fn);
+            for (int i = 0; i < frames.size(); ++i) {
+                QString p = fd.absoluteFilePath(frames[i]);
                 p.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-                lf.write(QStringLiteral("file '%1'\nduration %2\n").arg(p).arg(dur, 0, 'f', 6).toUtf8());
+                const double frameDur = (i == frames.size() - 1 && holdSec > 0.0) ? (dur + holdSec) : dur;
+                lf.write(QStringLiteral("file '%1'\nduration %2\n").arg(p).arg(frameDur, 0, 'f', 6).toUtf8());
             }
+            // FFmpeg concat demuxer requires repeating the final file entry so its duration is honored
+            QString lastP = fd.absoluteFilePath(frames.last());
+            lastP.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+            lf.write(QStringLiteral("file '%1'\n").arg(lastP).toUtf8());
             lf.close();
         }
     }
 
-    const QString vf = QStringLiteral("scale=%1:%2:force_original_aspect_ratio=decrease,pad=%1:%2:(ow-iw)/2:(oh-ih)/2:color=#16161C,format=yuv420p")
-                           .arg(outSz.width()).arg(outSz.height());
+    const QString vf = outSz.isEmpty()
+        ? QStringLiteral("scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p")
+        : QStringLiteral("scale=%1:%2:force_original_aspect_ratio=decrease,pad=%1:%2:(ow-iw)/2:(oh-ih)/2:color=#16161C,format=yuv420p")
+              .arg(outSz.width()).arg(outSz.height());
 
     MCanvasNotificationManager::instance()->notify(
-        tr("Rendering Timelapse…"), tr("Encoding %1 frames to %2").arg(frames.size()).arg(QFileInfo(outFile).fileName()),
+        tr("Rendering Video…"), tr("Encoding %1 frames to %2").arg(frames.size()).arg(QFileInfo(outFile).fileName()),
         MCanvasNoticeKind::Info);
 
     auto *proc = new QProcess(this);
@@ -3129,11 +3433,11 @@ void MCanvasOverlay::exportSocialTimelapse()
         proc->deleteLater();
         if (code == 0 && QFileInfo::exists(outFile)) {
             MCanvasNotificationManager::instance()->notify(
-                tr("Timelapse Ready!"), tr("Saved %1").arg(QFileInfo(outFile).fileName()), MCanvasNoticeKind::Success);
+                tr("Recording Ready!"), tr("Saved %1").arg(QFileInfo(outFile).fileName()), MCanvasNoticeKind::Success);
             QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(outFile).absolutePath()));
         } else {
             MCanvasNotificationManager::instance()->notify(
-                tr("Timelapse Export Failed"), tr("FFmpeg exited with code %1.").arg(code), MCanvasNoticeKind::Warning);
+                tr("Video Export Failed"), tr("FFmpeg exited with code %1.").arg(code), MCanvasNoticeKind::Warning);
         }
     });
     proc->start(ffmpeg, {
@@ -3148,6 +3452,190 @@ void MCanvasOverlay::exportSocialTimelapse()
         QStringLiteral("-movflags"), QStringLiteral("+faststart"),
         outFile
     });
+}
+
+void MCanvasOverlay::openQuickExportSheet()
+{
+    closePopover();
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) {
+        return;
+    }
+    KisDocument *doc = m_mainWindow->activeView()->document();
+    KisImageSP img = doc->image();
+    if (!img || !img->projection()) return;
+
+    KConfigGroup grp = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+
+    QDialog dlg(m_mainWindow);
+    dlg.setWindowTitle(tr("Quick Export & Share"));
+    dlg.setMinimumWidth(440);
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->setContentsMargins(20, 16, 20, 18);
+    lay->setSpacing(12);
+
+    auto *wmCheck = new QCheckBox(tr("Stamp Corner Watermark on Export"), &dlg);
+    wmCheck->setChecked(grp.readEntry(QStringLiteral("WatermarkEnabled"), false));
+    lay->addWidget(wmCheck);
+
+    auto *wmTextEdit = new QLineEdit(grp.readEntry(QStringLiteral("WatermarkText"), QStringLiteral("@mCanvas")), &dlg);
+    wmTextEdit->setPlaceholderText(tr("Signature text (e.g. @yourhandle) or leave blank if using logo PNG…"));
+    lay->addWidget(wmTextEdit);
+
+    auto *wmLogoRow = new QHBoxLayout();
+    auto *wmLogoEdit = new QLineEdit(grp.readEntry(QStringLiteral("WatermarkLogoPath"), QString()), &dlg);
+    wmLogoEdit->setPlaceholderText(tr("Optional transparent PNG logo…"));
+    auto *wmLogoBrowse = new QPushButton(tr("Logo…"), &dlg);
+    wmLogoBrowse->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(wmLogoBrowse, &QPushButton::clicked, &dlg, [&]() {
+        const QString p = QFileDialog::getOpenFileName(&dlg, tr("Choose Watermark PNG"), QString(), tr("Images (*.png *.webp *.svg)"));
+        if (!p.isEmpty()) wmLogoEdit->setText(p);
+    });
+    wmLogoRow->addWidget(wmLogoEdit, 1);
+    wmLogoRow->addWidget(wmLogoBrowse);
+    lay->addLayout(wmLogoRow);
+
+    auto *cornerRow = new QHBoxLayout();
+    cornerRow->addWidget(new QLabel(tr("Corner:"), &dlg));
+    auto *cornerCombo = new QComboBox(&dlg);
+    cornerCombo->addItems({tr("Bottom-Right"), tr("Bottom-Left"), tr("Top-Right"), tr("Top-Left")});
+    cornerCombo->setCurrentIndex(qBound(0, grp.readEntry(QStringLiteral("WatermarkCorner"), 0), 3));
+    cornerRow->addWidget(cornerCombo, 1);
+    lay->addLayout(cornerRow);
+
+    auto saveWmPrefs = [&]() {
+        grp.writeEntry(QStringLiteral("WatermarkEnabled"), wmCheck->isChecked());
+        grp.writeEntry(QStringLiteral("WatermarkText"), wmTextEdit->text());
+        grp.writeEntry(QStringLiteral("WatermarkLogoPath"), wmLogoEdit->text());
+        grp.writeEntry(QStringLiteral("WatermarkCorner"), cornerCombo->currentIndex());
+    };
+
+    auto renderFinalImage = [&](bool stripBackground, int maxDimPx) -> QImage {
+        saveWmPrefs();
+        // Temporarily strip Grayscale Value Check so exports are always true color!
+        const bool hadVc = m_valueCheckActive;
+        if (hadVc) removeValueCheckLayerIfPresent(false);
+
+        QList<KisNodeSP> hiddenBgNodes;
+        if (stripBackground && img->root()) {
+            for (KisNodeSP ch = img->root()->firstChild(); ch; ch = ch->nextSibling()) {
+                if (ch->visible() && (ch->name() == QStringLiteral("Paper Background") ||
+                                      ch->name() == QStringLiteral("Background") ||
+                                      ch->name() == i18n("Background"))) {
+                    ch->setVisible(false);
+                    hiddenBgNodes.append(ch);
+                }
+            }
+            if (!hiddenBgNodes.isEmpty()) {
+                img->refreshGraphAsync();
+                img->waitForDone();
+            }
+        }
+
+        QImage out = img->projection()->convertToQImage(nullptr, img->bounds());
+
+        for (KisNodeSP n : hiddenBgNodes) {
+            n->setVisible(true);
+        }
+        if (!hiddenBgNodes.isEmpty()) {
+            img->refreshGraphAsync();
+        }
+        if (hadVc) toggleGrayscaleValueCheck();
+
+        if (out.isNull()) return out;
+        if (maxDimPx > 0 && (out.width() > maxDimPx || out.height() > maxDimPx)) {
+            out = out.scaled(maxDimPx, maxDimPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+
+        if (wmCheck->isChecked()) {
+            QPainter p(&out);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            const int corner = cornerCombo->currentIndex();
+            const qreal pad = qMax(14.0, qMin(out.width(), out.height()) * 0.025);
+            QImage logoImg;
+            if (!wmLogoEdit->text().trimmed().isEmpty()) {
+                logoImg.load(wmLogoEdit->text().trimmed());
+            }
+            if (!logoImg.isNull()) {
+                const qreal targetH = qBound(28.0, out.height() * 0.065, 140.0);
+                const QImage sc = logoImg.scaledToHeight(qRound(targetH), Qt::SmoothTransformation);
+                const qreal x = (corner == 0 || corner == 2) ? (out.width() - sc.width() - pad) : pad;
+                const qreal y = (corner == 0 || corner == 1) ? (out.height() - sc.height() - pad) : pad;
+                p.setOpacity(0.78);
+                p.drawImage(QPointF(x, y), sc);
+            } else if (!wmTextEdit->text().trimmed().isEmpty()) {
+                const QString txt = wmTextEdit->text().trimmed();
+                QFont f(QStringLiteral("Inter"));
+                f.setPixelSize(qBound(14, qRound(out.height() * 0.024), 48));
+                f.setWeight(QFont::DemiBold);
+                p.setFont(f);
+                const QRect br = p.fontMetrics().boundingRect(txt);
+                const qreal x = (corner == 0 || corner == 2) ? (out.width() - br.width() - pad) : pad;
+                const qreal y = (corner == 0 || corner == 1) ? (out.height() - pad) : (pad + br.height());
+                p.setPen(QColor(0, 0, 0, 140));
+                p.drawText(QPointF(x + 1.5, y + 1.5), txt);
+                p.setPen(QColor(255, 255, 255, 210));
+                p.drawText(QPointF(x, y), txt);
+            }
+        }
+        return out;
+    };
+
+    const QString stem = sanitizeFileName(doc->path().isEmpty() ? doc->caption() : QFileInfo(doc->path()).completeBaseName());
+    const QString picDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+
+    auto *copyBtn = new QPushButton(tr("📋  Copy Artwork to Clipboard"), &dlg);
+    copyBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    connect(copyBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QImage out = renderFinalImage(false, 0);
+        if (!out.isNull() && QApplication::clipboard()) {
+            QApplication::clipboard()->setImage(out);
+            MCanvasNotificationManager::instance()->notify(
+                tr("Copied to Clipboard"), tr("Artwork (%1×%2) ready to paste anywhere.").arg(out.width()).arg(out.height()),
+                MCanvasNoticeKind::Success);
+            dlg.accept();
+        }
+    });
+    lay->addWidget(copyBtn);
+
+    auto *pngBtn = new QPushButton(tr("🖼  Export Transparent PNG (Full Res)"), &dlg);
+    pngBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(pngBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString outPath = QFileDialog::getSaveFileName(
+            &dlg, tr("Export Transparent PNG"), QDir(picDir).filePath(stem + QStringLiteral("_transparent.png")),
+            tr("PNG Image (*.png)"));
+        if (outPath.isEmpty()) return;
+        const QImage out = renderFinalImage(true, 0);
+        if (!out.isNull() && out.save(outPath, "PNG")) {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Transparent PNG Saved"), QFileInfo(outPath).fileName(), MCanvasNoticeKind::Success);
+            dlg.accept();
+        }
+    });
+    lay->addWidget(pngBtn);
+
+    auto *jpgBtn = new QPushButton(tr("🚀  Export Social JPG (2048px, 92% Quality)"), &dlg);
+    jpgBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(jpgBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString outPath = QFileDialog::getSaveFileName(
+            &dlg, tr("Export Social JPG"), QDir(picDir).filePath(stem + QStringLiteral("_social.jpg")),
+            tr("JPEG Image (*.jpg)"));
+        if (outPath.isEmpty()) return;
+        const QImage out = renderFinalImage(false, 2048);
+        if (!out.isNull() && out.save(outPath, "JPEG", 92)) {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Social JPG Saved"), QFileInfo(outPath).fileName(), MCanvasNoticeKind::Success);
+            dlg.accept();
+        }
+    });
+    lay->addWidget(jpgBtn);
+
+    auto *closeBtn = new QPushButton(tr("Close"), &dlg);
+    closeBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    lay->addWidget(closeBtn);
+
+    dlg.exec();
 }
 
 void MCanvasOverlay::openDocumentPageProperties()

@@ -45,6 +45,9 @@ Q_SIGNALS:
     void requestToggleGrayscaleCheck();
     void requestOpenRadialMenu();
     void requestExportSocialTimelapse();
+    void requestStartTimelapseRecording();
+    void requestStartScreenRecording();
+    void requestQuickExportSheet();
     void requestOpenPageProperties();
 
 private:
