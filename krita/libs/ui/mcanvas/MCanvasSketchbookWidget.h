@@ -63,11 +63,15 @@ private Q_SLOTS:
     void onExportWeb();
     void onSelectionChanged(int pageIndex, const QString &itemId);
     void onViewIndexChanged();
+    void onActivePageChanged();
+    void onMoveSelectedToOtherSpreadPage();
+    void onMoveSelectedToAnyPage();
 
 private:
     void markDirty();
     void rebuildOverviewGrid();
     void updateTopAndBottomBars();
+    void moveSelectedItemToPage(int targetPageIndex);
     int activeEditPageIndex() const;
 
     KisMainWindow *m_mainWindow {nullptr};
@@ -94,6 +98,8 @@ private:
 
     // Contextual selected-item floating bar
     QFrame *m_itemBar {nullptr};
+    QPushButton *m_otherPageBtn {nullptr};
+    QPushButton *m_movePageBtn {nullptr};
     QPushButton *m_multiplyBtn {nullptr};
     QPushButton *m_playPauseBtn {nullptr};
     QSlider *m_itemOpacitySlider {nullptr};
@@ -106,6 +112,9 @@ private:
     QLabel *m_pageIndicator {nullptr};
     QToolButton *m_nextBtn {nullptr};
     QWidget *m_editControlsGroup {nullptr};
+    QFrame *m_targetPageWrap {nullptr};
+    QPushButton *m_targetPageABtn {nullptr};
+    QPushButton *m_targetPageBBtn {nullptr};
 };
 
 #endif // MCANVAS_SKETCHBOOK_WIDGET_H

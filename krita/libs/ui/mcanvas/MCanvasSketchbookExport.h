@@ -53,7 +53,8 @@ void paintPage(QPainter &painter,
                const QHash<QString, QImage> &resolvedImages,
                SpineEdge spineEdge,
                bool drawPageNumber = true,
-               bool roundedOuterCorners = true);
+               bool roundedOuterCorners = true,
+               const QString &skipItemId = QString());
 
 // Helper to create a rounded-corner QPainterPath where only selected corners are rounded
 QPainterPath selectiveRoundedRect(const QRectF &r,
