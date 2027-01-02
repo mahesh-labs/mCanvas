@@ -161,6 +161,7 @@ private:
     void switchAnimationDrawerMode(bool curvesMode);
     void refreshAllButtonIcons();
     void updateTimelineActiveLayerLabel();
+    void scheduleHideLegacyDesktopChrome();
     void hideLegacyDesktopChrome();
     void restoreClassicDesktopChrome();
     void updateColorSwatch();
@@ -352,6 +353,7 @@ private:
     bool m_pureCanvasMode {false};
     bool m_edgeRailOnRight {false};
     bool m_syncingSliders {false};
+    bool m_hideChromeScheduled {false};
     bool m_destroying {false};
     QString m_lastToolBeforeEyedropper {QStringLiteral("KritaShape/KisToolBrush")};
 };

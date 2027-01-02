@@ -2188,9 +2188,23 @@ void MCanvasOverlay::setPureCanvasMode(bool enabled)
     updateGeometry();
 }
 
+void MCanvasOverlay::scheduleHideLegacyDesktopChrome()
+{
+    if (m_destroying || m_hideChromeScheduled) {
+        return;
+    }
+    m_hideChromeScheduled = true;
+    QTimer::singleShot(0, this, [this]() {
+        m_hideChromeScheduled = false;
+        if (!m_destroying && m_minimalMode) {
+            hideLegacyDesktopChrome();
+        }
+    });
+}
+
 void MCanvasOverlay::hideLegacyDesktopChrome()
 {
-    if (!m_mainWindow) {
+    if (m_destroying || !m_mainWindow) {
         return;
     }
     if (m_mainWindow->menuBar()) {
@@ -2199,7 +2213,7 @@ void MCanvasOverlay::hideLegacyDesktopChrome()
     if (m_mainWindow->statusBar()) {
         m_mainWindow->statusBar()->hide();
     }
-    const QList<QToolBar *> toolbars = m_mainWindow->findChildren<QToolBar *>();
+    const QList<QToolBar *> toolbars = m_mainWindow->findChildren<QToolBar *>(QString(), Qt::FindDirectChildrenOnly);
     for (QToolBar *tb : toolbars) {
         if (tb) {
             tb->hide();
@@ -2354,7 +2368,7 @@ void MCanvasOverlay::syncChromeState()
     const bool showPureRestore = m_minimalMode && isCanvasVisible() && m_pureCanvasMode;
 
     if (m_minimalMode) {
-        hideLegacyDesktopChrome();
+        scheduleHideLegacyDesktopChrome();
     }
 
     m_leftPill->setVisible(showCanvasHud);
