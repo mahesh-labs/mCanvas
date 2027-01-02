@@ -1030,13 +1030,31 @@ private:
                 m_flipBackPix = renderPageToPixmap(backPg, backRect, backSp);
             }
         } else {
-            // Cover <-> Spread: pre-render the cover board + inside leaf cleanly
+            // Cover <-> Spread: pre-render BOTH the cover board AND the inside page attached to it!
             const QRectF covRect = coverRectForStage();
             const bool isFrontCov = (m_flipFromIndex == -1 || m_flipTargetIndex == -1);
+            const int bookIdx = fromIsBook ? m_flipFromIndex : m_flipTargetIndex;
             m_flipFrontPix = renderCoverToPixmap(isFrontCov, covRect);
+
+            if (m_doc->layoutMode == MCanvasBookLayoutMode::TwoPageSpread &&
+                bookIdx >= 0 && bookIdx < m_doc->spreadCount()) {
+                QRectF aBook, bBook;
+                int pBookA = -1, pBookB = -1;
+                computePageRects(bookIdx, &aBook, &bBook, &pBookA, &pBookB);
+                const auto spA = vert ? MCanvasSketchbookRender::SpineBottom : MCanvasSketchbookRender::SpineRight;
+                const auto spB = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
+                if (isFrontCov) {
+                    // Front cover unfolds leftward/upward into slotA (Page 1)
+                    m_flipBackPix = renderPageToPixmap(pBookA, aBook, spA);
+                } else {
+                    // Back cover unfolds rightward/downward into slotB (last right/bottom page)
+                    m_flipBackPix = renderPageToPixmap(pBookB, bBook, spB);
+                }
+            }
         }
 
         m_flipAnim->stop();
+        m_flipAnim->setDuration((!fromIsBook || !toIsBook) ? 660 : 560);
         m_flipAnim->setStartValue(0.0);
         m_flipAnim->setEndValue(1.0);
         m_flipAnim->start();
@@ -1393,59 +1411,235 @@ private:
         const bool toIsBook = (m_flipTargetIndex >= 0 && m_flipTargetIndex < m_doc->spreadCount());
         const bool vert = m_doc->isVerticalFlip();
 
-        // Cover <-> Spread transition: true 3D perspective swinging cover hinged at the binding spine!
+        // Cover <-> Spread transition: true physical 3D hardcover opening!
+        // The binding spine glides smoothly from the closed cover edge to the open spread's center spine
+        // while the cover swings 0->180deg around that spine, physically revealing the underlying page
+        // on the first half and unfolding the inside page seamlessly on the second half!
         if (!fromIsBook || !toIsBook) {
             const bool openingCover = !fromIsBook && toIsBook;
+            const bool isFrontCov = (m_flipFromIndex == -1 || m_flipTargetIndex == -1);
             const int bookIdx = openingCover ? m_flipTargetIndex : m_flipFromIndex;
-            const qreal openT = openingCover ? t : (1.0 - t); // 0 = closed cover, 1 = open spread
+            const qreal openT = openingCover ? t : (1.0 - t); // 0.0 = closed cover, 1.0 = fully open spread
 
-            // Draw the underlying book spread fading/sliding smoothly into view
-            if (openT > 0.12) {
-                p.save();
-                p.setOpacity(qBound(0.0, (openT - 0.12) / 0.55, 1.0));
-                paintStaticView(p, bookIdx, false);
-                p.restore();
-            }
+            const QRectF cov = coverRectForStage();
+            QRectF aBook, bBook;
+            int pBookA = -1, pBookB = -1;
+            computePageRects(bookIdx, &aBook, &bBook, &pBookA, &pBookB);
 
-            // Swing the cover board in 3D perspective around its binding spine!
-            if (openT < 0.88 && !m_flipFrontPix.isNull()) {
-                const QRectF cov = coverRectForStage();
-                const qreal swingT = qBound(0.0, openT / 0.88, 1.0);
-                const qreal swingAngle = swingT * (M_PI * 0.55);
-                const qreal cS = qMax(0.03, qCos(swingAngle));
-                const qreal sS = qSin(swingAngle);
-
-                QPolygonF quad;
-                if (vert) {
-                    const qreal lift = sS * cov.width() * 0.085;
-                    const qreal outerY = cov.top() + cS * cov.height();
-                    quad << QPointF(cov.left(), cov.top())
-                         << QPointF(cov.right(), cov.top())
-                         << QPointF(cov.right() + lift, outerY)
-                         << QPointF(cov.left() - lift, outerY);
+            // Single-Page mode: cover lifts directly off the stationary single page underneath
+            if (m_doc->layoutMode == MCanvasBookLayoutMode::SinglePage || bBook.isNull()) {
+                const QRectF curR(
+                    cov.left() + (aBook.left() - cov.left()) * openT,
+                    cov.top() + (aBook.top() - cov.top()) * openT,
+                    cov.width() + (aBook.width() - cov.width()) * openT,
+                    cov.height() + (aBook.height() - cov.height()) * openT);
+                paintBookShell(p, curR, bookIdx);
+                const auto sp = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
+                if (pBookA >= 0) {
+                    MCanvasSketchbookRender::paintPage(p, curR, *m_doc, pBookA, m_imageCache, sp, true, true);
                 } else {
-                    const qreal lift = sS * cov.height() * 0.085;
-                    const qreal outerX = cov.left() + cS * cov.width();
-                    quad << QPointF(cov.left(), cov.top())
-                         << QPointF(outerX, cov.top() - lift * 0.72)
-                         << QPointF(outerX, cov.bottom() + lift * 0.92)
-                         << QPointF(cov.left(), cov.bottom());
+                    p.fillRect(curR, m_doc->paperColor);
                 }
 
-                // Soft sweeping shadow cast by the opening cover onto the desk/pages
-                p.save();
-                p.setOpacity(qBound(0.0, (1.0 - swingT) * 0.85, 1.0));
-                QPolygonF shQuad = quad.translated(sS * 18.0, 12.0 + sS * 14.0);
-                p.setPen(Qt::NoPen);
-                p.setBrush(QColor(0, 0, 0, qRound(95 * (1.0 - swingT * 0.5))));
-                p.drawPolygon(shQuad);
-                p.restore();
+                const qreal ang = openT * (M_PI * 0.56);
+                const qreal cS = qMax(0.02, qCos(ang));
+                const qreal sS = qSin(ang);
 
-                p.save();
-                p.setOpacity(qBound(0.0, 1.0 - qMax(0.0, (swingT - 0.72) / 0.28), 1.0));
-                drawPerspectiveLeaf(p, m_flipFrontPix, cov.size(), quad, true, vert, sS, cS);
-                p.restore();
+                // Cast shadow under lifting cover
+                if (vert) {
+                    QLinearGradient shG(curR.left(), curR.top(), curR.left(), curR.top() + curR.height() * (cS + 0.3 * sS));
+                    shG.setColorAt(0.0, QColor(10, 8, 6, qRound(sS * 125)));
+                    shG.setColorAt(1.0, QColor(10, 8, 6, 0));
+                    p.fillRect(curR, shG);
+                } else {
+                    QLinearGradient shG(curR.left(), curR.top(), curR.left() + curR.width() * (cS + 0.3 * sS), curR.top());
+                    shG.setColorAt(0.0, QColor(10, 8, 6, qRound(sS * 125)));
+                    shG.setColorAt(1.0, QColor(10, 8, 6, 0));
+                    p.fillRect(curR, shG);
+                }
+
+                if (openT < 0.96 && !m_flipFrontPix.isNull()) {
+                    QPolygonF quad;
+                    if (vert) {
+                        const qreal lift = sS * curR.width() * 0.085;
+                        const qreal outerY = curR.top() + cS * curR.height();
+                        quad << QPointF(curR.left(), curR.top())
+                             << QPointF(curR.right(), curR.top())
+                             << QPointF(curR.right() + lift, outerY)
+                             << QPointF(curR.left() - lift, outerY);
+                    } else {
+                        const qreal lift = sS * curR.height() * 0.085;
+                        const qreal outerX = curR.left() + cS * curR.width();
+                        quad << QPointF(curR.left(), curR.top())
+                             << QPointF(outerX, curR.top() - lift * 0.72)
+                             << QPointF(outerX, curR.bottom() + lift * 0.92)
+                             << QPointF(curR.left(), curR.bottom());
+                    }
+                    p.save();
+                    p.setOpacity(qBound(0.0, 1.0 - qMax(0.0, (openT - 0.80) / 0.16), 1.0));
+                    drawPerspectiveLeaf(p, m_flipFrontPix, curR.size(), quad, true, vert, sS, cS);
+                    p.restore();
+                }
+                return;
             }
+
+            // Two-Page Spread: spine glides smoothly from closed cover spine -> open spread center spine!
+            const qreal thetaOpen = openT * M_PI;
+            const qreal sinO = qSin(thetaOpen);
+            const qreal rawCosO = qCos(thetaOpen);
+            const qreal safeCosO = (qAbs(rawCosO) < 0.018) ? (rawCosO >= 0.0 ? 0.018 : -0.018) : rawCosO;
+            const qreal cosAbsO = qAbs(safeCosO);
+            const bool firstHalf = (openT < 0.5);
+
+            const auto spA = vert ? MCanvasSketchbookRender::SpineBottom : MCanvasSketchbookRender::SpineRight;
+            const auto spB = vert ? MCanvasSketchbookRender::SpineTop : MCanvasSketchbookRender::SpineLeft;
+
+            // Interpolate page dimensions cleanly from cover size -> spread page size
+            const QRectF refTarget = isFrontCov ? bBook : aBook;
+            const qreal curW = cov.width() + (refTarget.width() - cov.width()) * openT;
+            const qreal curH = cov.height() + (refTarget.height() - cov.height()) * openT;
+
+            QRectF curSlotA, curSlotB;
+            qreal spinePos = 0.0;
+            if (vert) {
+                const qreal curLeft = cov.left() + (refTarget.left() - cov.left()) * openT;
+                const qreal closedSpineY = isFrontCov ? cov.top() : cov.bottom();
+                const qreal openSpineY = aBook.bottom();
+                spinePos = closedSpineY + (openSpineY - closedSpineY) * openT;
+                curSlotA = QRectF(curLeft, spinePos - curH, curW, curH);
+                curSlotB = QRectF(curLeft, spinePos, curW, curH);
+            } else {
+                const qreal curTop = cov.top() + (refTarget.top() - cov.top()) * openT;
+                const qreal closedSpineX = isFrontCov ? cov.left() : cov.right();
+                const qreal openSpineX = aBook.right();
+                spinePos = closedSpineX + (openSpineX - closedSpineX) * openT;
+                curSlotA = QRectF(spinePos - curW, curTop, curW, curH);
+                curSlotB = QRectF(spinePos, curTop, curW, curH);
+            }
+
+            // 1) Draw dynamically growing book shell & cover board matching the currently open footprint!
+            const QRectF baseHalf = isFrontCov ? curSlotB : curSlotA;
+            QRectF shellRect = baseHalf;
+            if (!firstHalf) {
+                // Smoothly extend cover board under the unfolding opposite half as openT goes 0.5 -> 1.0
+                if (vert) {
+                    if (isFrontCov) shellRect.setTop(spinePos - cosAbsO * curH);
+                    else shellRect.setBottom(spinePos + cosAbsO * curH);
+                } else {
+                    if (isFrontCov) shellRect.setLeft(spinePos - cosAbsO * curW);
+                    else shellRect.setRight(spinePos + cosAbsO * curW);
+                }
+            }
+            const qreal pageR = m_doc->roundedCorners ? qMin(curW, curH) * 0.038 : 0.0;
+            const qreal boardR = m_doc->roundedCorners ? (pageR + 5.0) : 3.0;
+            p.save();
+            // Ambient desk shadow
+            QPainterPath deskSh;
+            deskSh.addRoundedRect(shellRect.adjusted(-8, 8, 12, 18), boardR + 4.0, boardR + 4.0);
+            p.fillPath(deskSh, QColor(0, 0, 0, 125));
+            // Peeking crimson bookmark ribbon anchored cleanly at the gliding spine
+            if (m_doc->cover.showRibbon) {
+                const qreal rx = vert ? shellRect.center().x() : spinePos;
+                const qreal rw = 14.0, rh = 24.0;
+                QPainterPath rib;
+                rib.moveTo(rx - rw * 0.5, shellRect.bottom() + 2.0);
+                rib.lineTo(rx + rw * 0.5, shellRect.bottom() + 2.0);
+                rib.lineTo(rx + rw * 0.5, shellRect.bottom() + rh);
+                rib.lineTo(rx, shellRect.bottom() + rh - 7.0);
+                rib.lineTo(rx - rw * 0.5, shellRect.bottom() + rh);
+                rib.closeSubpath();
+                p.fillPath(rib, m_doc->cover.ribbonColor);
+            }
+            // Matte Moleskine cover board rim
+            const QRectF boardRect = shellRect.adjusted(-7.0 * openT, -5.0 * openT, 7.0 * openT, 5.0 * openT);
+            QPainterPath boardPath;
+            boardPath.addRoundedRect(boardRect, boardR, boardR);
+            p.fillPath(boardPath, m_doc->cover.coverColor.darker(118));
+            p.setPen(QPen(QColor(255, 255, 255, qRound(26 * openT)), 1.0));
+            p.drawPath(boardPath);
+            // Layered physical page stack on the revealed stationary edge
+            if (!vert && openT > 0.05) {
+                for (int i = 2; i >= 1; --i) {
+                    const QRectF sR = isFrontCov
+                        ? QRectF(curSlotB.left(), curSlotB.top() + i * 0.35, curSlotB.width() + i * 1.5, curSlotB.height() - i * 0.7)
+                        : QRectF(curSlotA.left() - i * 1.5, curSlotA.top() + i * 0.35, curSlotA.width() + i * 1.5, curSlotA.height() - i * 0.7);
+                    const QPainterPath sp = isFrontCov
+                        ? MCanvasSketchbookRender::selectiveRoundedRect(sR, 0.0, pageR, pageR, 0.0)
+                        : MCanvasSketchbookRender::selectiveRoundedRect(sR, pageR, 0.0, 0.0, pageR);
+                    p.fillPath(sp, (i % 2 == 0) ? m_doc->paperColor.darker(116) : m_doc->paperColor.darker(107));
+                }
+            }
+            p.restore();
+
+            // 2) Paint the stationary underlying page solidly underneath the lifting cover (ZERO ghost fade!)
+            const int basePg = isFrontCov ? pBookB : pBookA;
+            const auto baseSp = isFrontCov ? spB : spA;
+            if (basePg >= 0) {
+                MCanvasSketchbookRender::paintPage(p, baseHalf, *m_doc, basePg, m_imageCache, baseSp, true, true);
+            } else {
+                p.fillRect(baseHalf, m_doc->paperColor);
+            }
+
+            // 3) Sweeping cast shadow on the stationary page as the cover swings open
+            const qreal shAlpha = qBound(0.0, sinO * 125.0, 125.0);
+            if (firstHalf) {
+                if (vert) {
+                    const qreal reach = baseHalf.height() * (0.28 + 0.58 * sinO);
+                    QLinearGradient castG(baseHalf.left(), spinePos,
+                                          baseHalf.left(), isFrontCov ? (spinePos + reach) : (spinePos - reach));
+                    castG.setColorAt(0.0, QColor(10, 8, 6, qRound(shAlpha)));
+                    castG.setColorAt(0.55, QColor(10, 8, 6, qRound(shAlpha * 0.42)));
+                    castG.setColorAt(1.0, QColor(10, 8, 6, 0));
+                    p.fillRect(baseHalf, castG);
+                } else {
+                    const qreal reach = baseHalf.width() * (0.28 + 0.58 * sinO);
+                    QLinearGradient castG(spinePos, baseHalf.top(),
+                                          isFrontCov ? (spinePos + reach) : (spinePos - reach), baseHalf.top());
+                    castG.setColorAt(0.0, QColor(10, 8, 6, qRound(shAlpha)));
+                    castG.setColorAt(0.55, QColor(10, 8, 6, qRound(shAlpha * 0.42)));
+                    castG.setColorAt(1.0, QColor(10, 8, 6, 0));
+                    p.fillRect(baseHalf, castG);
+                }
+            }
+
+            // 4) Draw the 3D perspective swinging cover (openT < 0.5) -> inside page (openT >= 0.5)!
+            const bool leafOnSlotB = (isFrontCov && firstHalf) || (!isFrontCov && !firstHalf);
+            const QPixmap &leafPix = firstHalf ? m_flipFrontPix : m_flipBackPix;
+            const QRectF refRect = leafOnSlotB ? curSlotB : curSlotA;
+            QPolygonF dstQuad;
+            if (vert) {
+                const qreal lift = sinO * refRect.width() * 0.082;
+                if (leafOnSlotB) {
+                    const qreal outerY = spinePos + cosAbsO * refRect.height();
+                    dstQuad << QPointF(refRect.left(), spinePos)
+                            << QPointF(refRect.right(), spinePos)
+                            << QPointF(refRect.right() + lift, outerY)
+                            << QPointF(refRect.left() - lift, outerY);
+                } else {
+                    const qreal outerY = spinePos - cosAbsO * refRect.height();
+                    dstQuad << QPointF(refRect.left() - lift, outerY)
+                            << QPointF(refRect.right() + lift, outerY)
+                            << QPointF(refRect.right(), spinePos)
+                            << QPointF(refRect.left(), spinePos);
+                }
+            } else {
+                const qreal liftTop = sinO * refRect.height() * 0.068;
+                const qreal liftBot = sinO * refRect.height() * 0.088;
+                if (leafOnSlotB) {
+                    const qreal outerX = spinePos + cosAbsO * refRect.width();
+                    dstQuad << QPointF(spinePos, refRect.top())
+                            << QPointF(outerX, refRect.top() - liftTop)
+                            << QPointF(outerX, refRect.bottom() + liftBot)
+                            << QPointF(spinePos, refRect.bottom());
+                } else {
+                    const qreal outerX = spinePos - cosAbsO * refRect.width();
+                    dstQuad << QPointF(outerX, refRect.top() - liftTop)
+                            << QPointF(spinePos, refRect.top())
+                            << QPointF(spinePos, refRect.bottom())
+                            << QPointF(outerX, refRect.bottom() + liftBot);
+                }
+            }
+            drawPerspectiveLeaf(p, leafPix, refRect.size(), dstQuad, leafOnSlotB, vert, sinO, cosAbsO);
             return;
         }
 

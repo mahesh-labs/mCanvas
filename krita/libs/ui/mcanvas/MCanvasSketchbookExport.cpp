@@ -1134,39 +1134,131 @@ function renderStatic() {
   updateLabel();
 }
 
+function buildFrontCoverEl(pw, ph) {
+  const cov = document.createElement('div');
+  cov.className = 'cover-card';
+  cov.style.width = pw + 'px'; cov.style.height = ph + 'px';
+  cov.style.background = 'linear-gradient(135deg, ' + BOOK.cover.coverColor + ', #111)';
+  cov.style.fontFamily = fontFor(BOOK.cover.fontStyle);
+  if (BOOK.cover.coverImage) {
+    const im = document.createElement('img');
+    im.src = BOOK.cover.coverImage;
+    im.style.position = 'absolute'; im.style.objectFit = 'cover'; im.style.opacity = BOOK.cover.coverImageOpacity;
+    if (BOOK.cover.coverImageFit === 1) { im.style.inset = '0'; im.style.width='100%'; im.style.height='100%'; }
+    else if (BOOK.cover.coverImageFit === 2) { im.style.left='0'; im.style.top='0'; im.style.width='100%'; im.style.height='56%'; }
+    else { im.style.left='14%'; im.style.top='13%'; im.style.width='72%'; im.style.height='52%'; im.style.borderRadius='8px'; }
+    cov.appendChild(im);
+  }
+  const sp = document.createElement('div'); sp.className = 'cover-spine'; cov.appendChild(sp);
+  if (BOOK.cover.showElasticBand) {
+    const bd = document.createElement('div'); bd.className = 'cover-band'; bd.style.background = BOOK.cover.bandColor; cov.appendChild(bd);
+  }
+  const tx = document.createElement('div'); tx.className = 'cover-text'; tx.style.color = BOOK.cover.textColor;
+  tx.innerHTML = '<div class="cover-title" style="font-size:' + Math.max(16, Math.round(pw*0.085)) + 'px"></div><div class="cover-sub" style="font-size:' + Math.max(11, Math.round(pw*0.045)) + 'px"></div>';
+  tx.querySelector('.cover-title').textContent = BOOK.title;
+  tx.querySelector('.cover-sub').textContent = BOOK.subtitle || '';
+  cov.appendChild(tx);
+  return cov;
+}
+
 function animateFlip(fromIdx, toIdx) {
   const wrap = document.getElementById('bookWrap');
   const fromIsBook = (fromIdx >= 0 && fromIdx < totalSpreads);
   const toIsBook = (toIdx >= 0 && toIdx < totalSpreads);
   const forward = toIdx > fromIdx;
 
-  // Cover <-> Book smooth 3D hinge swing
+  // Cover <-> Book true physical 3D hardcover opening/closing synced to the gliding center spine!
   if (!fromIsBook || !toIsBook) {
     isAnimating = true;
-    const first = wrap.firstElementChild;
-    if (first) {
-      first.style.transition = 'transform .26s ease-in, opacity .26s ease-in';
-      first.style.transform = isVert ? 'rotateX(72deg) scale(.96)' : 'rotateY(-72deg) scale(.96)';
-      first.style.opacity = '0.35';
-    }
-    setTimeout(() => {
-      viewIndex = toIdx;
-      renderStatic();
-      const nextEl = wrap.firstElementChild;
-      if (nextEl) {
-        nextEl.style.transition = 'none';
-        nextEl.style.transform = isVert ? 'rotateX(-58deg) scale(.96)' : 'rotateY(58deg) scale(.96)';
-        nextEl.style.opacity = '0.45';
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          nextEl.style.transition = 'transform .32s cubic-bezier(.22,.61,.36,1), opacity .32s ease-out';
-          nextEl.style.transform = 'none';
-          nextEl.style.opacity = '1';
-          setTimeout(() => { isAnimating = false; }, 330);
-        }));
-      } else {
+    const isFrontCov = (fromIdx === -1 || toIdx === -1);
+    const opening = !fromIsBook && toIsBook;
+    const bookIdx = opening ? toIdx : fromIdx;
+    const { pw, ph } = calcDims(bookIdx);
+    const r = BOOK.roundedCorners ? Math.round(Math.min(pw, ph) * 0.038) : 0;
+    const [bA, bB] = spreadPagesFor(bookIdx);
+
+    wrap.innerHTML = '';
+    const shell = document.createElement('div');
+    shell.className = 'book-shell' + (isVert ? ' vertical' : '');
+    shell.style.background = BOOK.cover.coverColor;
+    shell.style.transition = 'transform .66s cubic-bezier(.38,.05,.22,1)';
+
+    const inner = document.createElement('div');
+    inner.className = 'book-inner';
+    const radA = isVert ? `${r}px ${r}px 0 0` : `${r}px 0 0 ${r}px`;
+    const radB = isVert ? `0 0 ${r}px ${r}px` : `0 ${r}px ${r}px 0`;
+    const spA = isVert ? 'spine-bottom' : 'spine-right';
+    const spB = isVert ? 'spine-top' : 'spine-left';
+
+    if (isSpread && isFrontCov) {
+      // Closed cover sits centered over slotB, so closed offset shifts entire 2-page shell left by pw/2!
+      const closedShift = isVert ? `translateY(${-ph * 0.5}px)` : `translateX(${-pw * 0.5}px)`;
+      shell.style.transform = opening ? closedShift : 'none';
+
+      // Invisible spacer for left/top half while cover swings open onto it
+      const spacer = document.createElement('div');
+      spacer.style.width = pw + 'px'; spacer.style.height = ph + 'px';
+      spacer.style.flexShrink = '0';
+      inner.appendChild(spacer);
+      inner.appendChild(buildPageEl(bB, pw, ph, spB, radB, isVert ? 'center' : 'right'));
+
+      const leaf = document.createElement('div');
+      leaf.className = 'turn-leaf';
+      leaf.style.width = pw + 'px'; leaf.style.height = ph + 'px';
+      leaf.style.left = isVert ? '0' : (pw + 'px');
+      leaf.style.top = isVert ? (ph + 'px') : '0';
+      leaf.style.transformOrigin = isVert ? 'center top' : 'left center';
+
+      const closedRot = isVert ? 'rotateX(0deg) translateZ(1px)' : 'rotateY(0deg) translateZ(1px)';
+      const openRot   = isVert ? 'rotateX(180deg) translateZ(1px)' : 'rotateY(-180deg) translateZ(1px)';
+      leaf.style.transform = opening ? closedRot : openRot;
+
+      const frontFace = document.createElement('div');
+      frontFace.className = 'leaf-face';
+      frontFace.appendChild(buildFrontCoverEl(pw, ph));
+
+      const backFace = document.createElement('div');
+      backFace.className = 'leaf-face ' + (isVert ? 'back-v' : 'back-h');
+      backFace.appendChild(buildPageEl(bA, pw, ph, spA, radA, isVert ? 'center' : 'left'));
+
+      leaf.appendChild(frontFace);
+      leaf.appendChild(backFace);
+      inner.appendChild(leaf);
+      shell.appendChild(inner);
+      wrap.appendChild(shell);
+
+      void leaf.offsetWidth;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        shell.style.transform = opening ? 'none' : closedShift;
+        leaf.style.transform = opening ? openRot : closedRot;
+      }));
+      setTimeout(() => {
+        viewIndex = toIdx;
         isAnimating = false;
-      }
-    }, 260);
+        renderStatic();
+      }, 680);
+      return;
+    }
+
+    // Back cover or single-page smooth 3D swing
+    const first = wrap.firstElementChild;
+    viewIndex = toIdx;
+    renderStatic();
+    const nextEl = wrap.firstElementChild;
+    if (nextEl) {
+      nextEl.style.transition = 'none';
+      nextEl.style.transform = isVert ? 'rotateX(-45deg)' : 'rotateY(45deg)';
+      nextEl.style.opacity = '0.5';
+      void nextEl.offsetWidth;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        nextEl.style.transition = 'transform .42s cubic-bezier(.22,.61,.36,1), opacity .42s ease-out';
+        nextEl.style.transform = 'none';
+        nextEl.style.opacity = '1';
+        setTimeout(() => { isAnimating = false; }, 430);
+      }));
+    } else {
+      isAnimating = false;
+    }
     return;
   }
 
