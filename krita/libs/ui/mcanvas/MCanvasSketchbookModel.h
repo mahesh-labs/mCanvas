@@ -170,6 +170,9 @@ bool importCoverImageIntoBundle(const MCanvasSketchbookDoc &doc,
 // Helper to load a crisp QImage from a .kra/.krz/.ora archive or normal image file
 QImage loadArtworkOrImageFile(const QString &filePath);
 
+// Fast check whether a file is animated (.gif, video, or .kra/.krz containing animation keyframes)
+bool isAnimatedArtworkFile(const QString &filePath);
+
 QString flipDirectionLabel(MCanvasBookFlipDir dir);
 QString paperTemplateLabel(MCanvasPaperTemplate tpl);
 QString frameStyleLabel(MCanvasItemFrameStyle style);

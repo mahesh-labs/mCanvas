@@ -5,6 +5,15 @@
 #include "MCanvasSketchbookModel.h"
 #include "MCanvasTheme.h"
 
+#include "KisDocument.h"
+#include "KisPart.h"
+#include "kis_image.h"
+#include "kis_image_animation_interface.h"
+#include "kis_keyframe_channel.h"
+#include "kis_node.h"
+#include "kis_paint_device.h"
+#include "kis_time_span.h"
+
 #include <KoStore.h>
 
 #include <QCoreApplication>
@@ -17,9 +26,13 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QScopedPointer>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QUuid>
 #include <algorithm>
+#include <climits>
+#include <functional>
 
 namespace {
 
@@ -455,6 +468,63 @@ QImage loadArtworkOrImageFile(const QString &filePath)
     return reader.read();
 }
 
+bool isAnimatedArtworkFile(const QString &filePath)
+{
+    const QFileInfo fi(filePath);
+    if (!fi.exists() || !fi.isFile()) {
+        return false;
+    }
+    const QString ext = fi.suffix().toLower();
+    if (isGifExtension(ext) || isVideoExtension(ext)) {
+        return true;
+    }
+    if (ext == QLatin1String("kra") || ext == QLatin1String("krz")) {
+        QScopedPointer<KoStore> store(KoStore::createStore(filePath, KoStore::Read, QByteArray(), KoStore::Zip));
+        if (!store || store->bad()) {
+            return false;
+        }
+        if (!store->hasFile(QStringLiteral("maindoc.xml")) || !store->open(QStringLiteral("maindoc.xml"))) {
+            return false;
+        }
+        const QByteArray xmlBytes = store->read(store->size());
+        store->close();
+
+        // Fast inspect: Krita animated layers reference keyframe XML files via keyframes="..."
+        const QString xml = QString::fromUtf8(xmlBytes);
+        static const QRegularExpression kfAttrRx(QStringLiteral("keyframes=\"([^\"]+)\""));
+        QRegularExpressionMatchIterator it = kfAttrRx.globalMatch(xml);
+        if (!it.hasNext()) {
+            return false;
+        }
+        // Check whether any referenced keyframes file has >= 2 keyframes
+        QString docPrefix;
+        static const QRegularExpression imgNameRx(QStringLiteral("<IMAGE[^>]+name=\"([^\"]+)\""));
+        const QRegularExpressionMatch imgMatch = imgNameRx.match(xml);
+        if (imgMatch.hasMatch()) {
+            docPrefix = imgMatch.captured(1) + QStringLiteral("/layers/");
+        }
+        while (it.hasNext()) {
+            const QString relKf = it.next().captured(1);
+            const QStringList candidates = {
+                docPrefix + relKf,
+                QStringLiteral("layers/") + relKf,
+                relKf
+            };
+            for (const QString &cand : candidates) {
+                if (store->hasFile(cand) && store->open(cand)) {
+                    const QByteArray kfBytes = store->read(store->size());
+                    store->close();
+                    if (kfBytes.count("<keyframe") >= 2) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool importMediaIntoBundle(const MCanvasSketchbookDoc &doc,
                            const QString &sourceFilePath,
                            MCanvasSketchbookItem *outItem,
@@ -482,19 +552,120 @@ bool importMediaIntoBundle(const MCanvasSketchbookDoc &doc,
     QSize mediaSize(doc.pageWidthPx, doc.pageHeightPx);
 
     if (isKraOrOraExtension(ext)) {
-        const QImage img = loadArtworkOrImageFile(sourceFilePath);
-        if (img.isNull()) {
-            if (errorOut) *errorOut = QStringLiteral("Could not extract preview image from artwork file.");
-            return false;
+        // If this .kra/.krz file is an animation, render its frames into a live looping GIF for Sketchbook playback!
+        bool importedAsAnimGif = false;
+        const QString ffmpeg = findFfmpegExecutable();
+        if (!ffmpeg.isEmpty() && isAnimatedArtworkFile(sourceFilePath)) {
+            QScopedPointer<KisDocument> animDoc(KisPart::instance()->createDocument());
+            if (animDoc) {
+                animDoc->setFileBatchMode(true);
+                if (animDoc->openPath(sourceFilePath, KisDocument::DontAddToRecent) && animDoc->image()) {
+                    KisImageSP img = animDoc->image();
+                    KisImageAnimationInterface *anim = img->animationInterface();
+                    if (anim && anim->hasAnimation()) {
+                        // Scan actual keyframe times across all layers to avoid long empty trailing hold tails
+                        int minKey = INT_MAX;
+                        int maxKey = -1;
+                        int totalKeys = 0;
+                        std::function<void(KisNodeSP)> scanNode = [&](KisNodeSP n) {
+                            if (!n) return;
+                            const auto channels = n->keyframeChannels();
+                            for (KisKeyframeChannel *ch : channels) {
+                                if (!ch) continue;
+                                const QSet<int> times = ch->allKeyframeTimes();
+                                totalKeys += times.size();
+                                for (int t : times) {
+                                    if (t < minKey) minKey = t;
+                                    if (t > maxKey) maxKey = t;
+                                }
+                            }
+                            for (KisNodeSP c = n->firstChild(); c; c = c->nextSibling()) {
+                                scanNode(c);
+                            }
+                        };
+                        scanNode(img->root());
+
+                        const KisTimeSpan docRange = anim->documentPlaybackRange();
+                        int startF = (docRange.isValid()) ? docRange.start() : (minKey < INT_MAX ? minKey : 0);
+                        int endF = (docRange.isValid() && !docRange.isInfinite())
+                                       ? docRange.end()
+                                       : qMax(maxKey, anim->totalLength() - 1);
+                        if (maxKey > startF && endF > maxKey + 24) {
+                            endF = maxKey + 1;
+                        }
+
+                        if (totalKeys >= 2 && endF > startF) {
+                            const int totalSpan = endF - startF + 1;
+                            const int step = qMax(1, (totalSpan + 149) / 150);
+                            const int fps = qBound(1, qRound(double(qMax(1, anim->framerate())) / double(step)), 30);
+
+                            QTemporaryDir tmpDir;
+                            if (tmpDir.isValid()) {
+                                int frameIdx = 0;
+                                const QString posterRel = QStringLiteral("assets/gif_%1_poster.png").arg(uid);
+                                const QString posterAbs = QDir(doc.bundleDir).filePath(posterRel);
+
+                                for (int f = startF; f <= endF; f += step) {
+                                    anim->switchCurrentTimeAsync(f, KisImageAnimationInterface::STAO_FORCE_REGENERATION);
+                                    img->waitForDone();
+                                    QImage frameImg = img->projection()->convertToQImage(nullptr, img->bounds());
+                                    if (frameImg.isNull()) continue;
+                                    if (frameImg.width() > 720 || frameImg.height() > 720) {
+                                        frameImg = frameImg.scaled(720, 720, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                                    }
+                                    if (frameIdx == 0) {
+                                        frameImg.save(posterAbs, "PNG");
+                                    }
+                                    frameImg.save(
+                                        QDir(tmpDir.path()).filePath(QStringLiteral("frame_%1.png").arg(frameIdx, 4, 10, QLatin1Char('0'))),
+                                        "PNG");
+                                    ++frameIdx;
+                                }
+
+                                if (frameIdx >= 2) {
+                                    const QString gifRel = QStringLiteral("assets/gif_%1.gif").arg(uid);
+                                    const QString gifAbs = QDir(doc.bundleDir).filePath(gifRel);
+                                    QProcess proc;
+                                    proc.start(ffmpeg, {
+                                        QStringLiteral("-y"),
+                                        QStringLiteral("-framerate"), QString::number(fps),
+                                        QStringLiteral("-i"), QDir(tmpDir.path()).filePath(QStringLiteral("frame_%04d.png")),
+                                        QStringLiteral("-vf"), QStringLiteral("split[s0][s1];[s0]palettegen=max_colors=256:reserve_transparent=1[p];[s1][p]paletteuse=alpha_threshold=128:dither=bayer"),
+                                        QStringLiteral("-loop"), QStringLiteral("0"),
+                                        gifAbs
+                                    });
+                                    if (proc.waitForFinished(45000) && QFileInfo::exists(gifAbs) && QFileInfo(gifAbs).size() > 0) {
+                                        item.kind = MCanvasBookMediaKind::Gif;
+                                        item.assetRelPath = gifRel;
+                                        if (QFileInfo::exists(posterAbs)) {
+                                            item.posterRelPath = posterRel;
+                                        }
+                                        mediaSize = img->bounds().size();
+                                        importedAsAnimGif = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        const QString rel = QStringLiteral("assets/art_%1.png").arg(uid);
-        if (!img.save(QDir(doc.bundleDir).filePath(rel), "PNG")) {
-            if (errorOut) *errorOut = QStringLiteral("Failed to save extracted artwork PNG.");
-            return false;
+
+        if (!importedAsAnimGif) {
+            const QImage img = loadArtworkOrImageFile(sourceFilePath);
+            if (img.isNull()) {
+                if (errorOut) *errorOut = QStringLiteral("Could not extract preview image from artwork file.");
+                return false;
+            }
+            const QString rel = QStringLiteral("assets/art_%1.png").arg(uid);
+            if (!img.save(QDir(doc.bundleDir).filePath(rel), "PNG")) {
+                if (errorOut) *errorOut = QStringLiteral("Failed to save extracted artwork PNG.");
+                return false;
+            }
+            item.kind = MCanvasBookMediaKind::Image;
+            item.assetRelPath = rel;
+            mediaSize = img.size();
         }
-        item.kind = MCanvasBookMediaKind::Image;
-        item.assetRelPath = rel;
-        mediaSize = img.size();
     } else if (isGifExtension(ext)) {
         const QString rel = QStringLiteral("assets/gif_%1.gif").arg(uid);
         const QString dst = QDir(doc.bundleDir).filePath(rel);

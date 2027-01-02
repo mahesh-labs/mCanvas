@@ -7,30 +7,44 @@
 #include "MCanvasIcons.h"
 #include "MCanvasTheme.h"
 
+#include "kis_icon_utils.h"
+#include "utils/KisRecentDocumentsModelWrapper.h"
+
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QDateTime>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QSet>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStandardItem>
+#include <QStandardItemModel>
+#include <QStandardPaths>
+#include <QStyledItemDelegate>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWindow>
 #include <QtMath>
+#include <algorithm>
 
 namespace {
 
@@ -1415,6 +1429,428 @@ void MCanvasDocumentPagePropertiesDialog::updateSummaryAndPreview()
 }
 
 bool MCanvasDocumentPagePropertiesDialog::eventFilter(QObject *watched, QEvent *event)
+{
+#ifndef Q_OS_ANDROID
+    if (watched == m_dragHeader && event->type() == QEvent::MouseButtonPress) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton && windowHandle()) {
+            windowHandle()->startSystemMove();
+            return true;
+        }
+    }
+#endif
+    return QDialog::eventFilter(watched, event);
+}
+
+// ============================================================================
+// MCanvasRecentArtPickerDialog (Visual Thumbnail Grid Picker like Landing Page)
+// ============================================================================
+
+namespace {
+
+enum PickerRoles {
+    PickerRolePath     = Qt::UserRole + 201,
+    PickerRoleFolder   = Qt::UserRole + 202,
+    PickerRoleAnimated = Qt::UserRole + 203
+};
+
+class RecentArtCardDelegate : public QStyledItemDelegate
+{
+public:
+    explicit RecentArtCardDelegate(QObject *parent = nullptr)
+        : QStyledItemDelegate(parent)
+    {
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override
+    {
+        return QSize(208, 198);
+    }
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF cardRect = QRectF(option.rect).adjusted(7, 7, -7, -7);
+        const bool hovered = option.state & QStyle::State_MouseOver;
+        const bool selected = option.state & QStyle::State_Selected;
+        const bool isAnim = index.data(PickerRoleAnimated).toBool();
+        const QColor accent = MCanvasTheme::loadConfig().accentColor;
+
+        QPainterPath cardPath;
+        cardPath.addRoundedRect(cardRect, 13.0, 13.0);
+        painter->fillPath(cardPath, selected ? QColor("#252436")
+                                             : (hovered ? QColor("#22222C") : QColor("#181820")));
+        const QColor borderCol = selected ? accent
+                                          : (hovered ? QColor(255, 255, 255, 56) : QColor(255, 255, 255, 20));
+        painter->setPen(QPen(borderCol, selected ? 2.2 : 1.0));
+        painter->drawPath(cardPath);
+
+        // Thumbnail preview box
+        const QRectF thumbRect(cardRect.left() + 9, cardRect.top() + 9,
+                               cardRect.width() - 18, cardRect.height() - 54);
+        QPainterPath thumbPath;
+        thumbPath.addRoundedRect(thumbRect, 9.0, 9.0);
+        painter->fillPath(thumbPath, QColor("#111116"));
+
+        const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
+        if (!icon.isNull()) {
+            const QPixmap pm = icon.pixmap(thumbRect.size().toSize() * 2);
+            if (!pm.isNull()) {
+                const QPixmap scaled = pm.scaled(thumbRect.size().toSize(),
+                                                 Qt::KeepAspectRatio,
+                                                 Qt::SmoothTransformation);
+                const QPointF drawPos(
+                    thumbRect.center().x() - scaled.width() / 2.0,
+                    thumbRect.center().y() - scaled.height() / 2.0);
+                painter->save();
+                painter->setClipPath(thumbPath);
+                painter->drawPixmap(drawPos, scaled);
+                painter->restore();
+            }
+        }
+
+        // ANIM / GIF badge in top-right corner of animated artworks
+        if (isAnim) {
+            const QString badge = QStringLiteral("ANIM · GIF");
+            QFont bf = option.font;
+            bf.setPixelSize(9);
+            bf.setWeight(QFont::Bold);
+            painter->setFont(bf);
+            const int tw = painter->fontMetrics().horizontalAdvance(badge);
+            const QRectF br(thumbRect.right() - tw - 14.0, thumbRect.top() + 6.0, tw + 10.0, 17.0);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(accent);
+            painter->drawRoundedRect(br, 8.5, 8.5);
+            painter->setPen(QColor("#FFFFFF"));
+            painter->drawText(br, Qt::AlignCenter, badge);
+        }
+
+        // Selection check circle in top-left corner when selected
+        if (selected) {
+            const QRectF chk(thumbRect.left() + 6.0, thumbRect.top() + 6.0, 22.0, 22.0);
+            painter->setPen(QPen(QColor("#FFFFFF"), 1.5));
+            painter->setBrush(accent);
+            painter->drawEllipse(chk);
+            QFont cf = option.font;
+            cf.setPixelSize(12);
+            cf.setWeight(QFont::Bold);
+            painter->setFont(cf);
+            painter->setPen(QColor("#FFFFFF"));
+            painter->drawText(chk, Qt::AlignCenter, QStringLiteral("✓"));
+        }
+
+        // Title & Folder subtitle
+        const QString title = index.data(Qt::DisplayRole).toString();
+        const QString folder = index.data(PickerRoleFolder).toString();
+
+        QFont tf = option.font;
+        tf.setPixelSize(12);
+        tf.setWeight(QFont::DemiBold);
+        painter->setFont(tf);
+        painter->setPen(QColor("#F2F2F7"));
+        const QRectF textR(cardRect.left() + 10, thumbRect.bottom() + 7, cardRect.width() - 20, 18);
+        painter->drawText(textR, Qt::AlignLeft | Qt::AlignVCenter,
+                          painter->fontMetrics().elidedText(title, Qt::ElideRight, int(textR.width())));
+
+        if (!folder.isEmpty()) {
+            QFont sf = option.font;
+            sf.setPixelSize(10);
+            painter->setFont(sf);
+            painter->setPen(isAnim ? accent.lighter(135) : QColor("#8E8E93"));
+            const QRectF subR(cardRect.left() + 10, textR.bottom(), cardRect.width() - 20, 15);
+            const QString subTxt = isAnim ? QStringLiteral("Animation · %1").arg(folder) : folder;
+            painter->drawText(subR, Qt::AlignLeft | Qt::AlignVCenter,
+                              painter->fontMetrics().elidedText(subTxt, Qt::ElideRight, int(subR.width())));
+        }
+
+        painter->restore();
+    }
+};
+
+} // namespace
+
+MCanvasRecentArtPickerDialog::MCanvasRecentArtPickerDialog(QWidget *parent)
+    : QDialog(parent)
+{
+    setWindowTitle(tr("Add Artwork to Sketchbook"));
+    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    setModal(true);
+    setProperty("mcanvasDecorated", true);
+    setProperty("mcanvasFrameless", true);
+
+    const QSize scr = screen() ? screen()->availableGeometry().size() : QSize(1280, 760);
+    resize(qMin(880, qMax(520, scr.width() - 120)),
+           qMin(640, qMax(420, scr.height() - 110)));
+    setMinimumSize(460, 380);
+
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+
+    auto *frame = new QFrame(this);
+    frame->setObjectName(QStringLiteral("mcanvasDialogFrame"));
+    outer->addWidget(frame);
+
+    auto *root = new QVBoxLayout(frame);
+    root->setContentsMargins(20, 16, 20, 16);
+    root->setSpacing(12);
+
+    // ===== Draggable Header =====
+    m_dragHeader = new QWidget(frame);
+    m_dragHeader->setCursor(Qt::OpenHandCursor);
+    m_dragHeader->installEventFilter(this);
+    auto *topRow = new QHBoxLayout(m_dragHeader);
+    topRow->setContentsMargins(0, 0, 0, 0);
+    topRow->setSpacing(10);
+
+    auto *heading = new QLabel(tr("Add Recent & Saved Artworks"), m_dragHeader);
+    heading->setStyleSheet(QStringLiteral(
+        "color: #FFFFFF; font-size: 18px; font-weight: 700; background: transparent; border: none;"));
+    topRow->addWidget(heading);
+    topRow->addStretch(1);
+
+    const bool isLight = (MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight);
+    auto *closeBtn = new QToolButton(m_dragHeader);
+    closeBtn->setObjectName(QStringLiteral("mcanvasWinCloseBtn"));
+    closeBtn->setCursor(Qt::ArrowCursor);
+    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 16));
+    closeBtn->setIconSize(QSize(16, 16));
+    closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    connect(closeBtn, &QToolButton::clicked, this, &QDialog::reject);
+    topRow->addWidget(closeBtn);
+    root->addWidget(m_dragHeader);
+
+    // ===== Search Bar + Hint =====
+    auto *searchRow = new QHBoxLayout();
+    searchRow->setSpacing(10);
+    m_searchEdit = new QLineEdit(frame);
+    m_searchEdit->setPlaceholderText(tr("Search artworks by name… (animated .kra files auto-play as live GIFs)"));
+    m_searchEdit->setClearButtonEnabled(true);
+    connect(m_searchEdit, &QLineEdit::textChanged, this, &MCanvasRecentArtPickerDialog::applyFilter);
+    searchRow->addWidget(m_searchEdit, 1);
+    root->addLayout(searchRow);
+
+    // ===== Thumbnail Gallery Grid (Landing Page style) =====
+    m_model = new QStandardItemModel(this);
+    m_gridView = new QListView(frame);
+    m_gridView->setObjectName(QStringLiteral("mcanvasGalleryGrid"));
+    m_gridView->setViewMode(QListView::IconMode);
+    m_gridView->setResizeMode(QListView::Adjust);
+    m_gridView->setMovement(QListView::Static);
+    m_gridView->setWrapping(true);
+    m_gridView->setUniformItemSizes(true);
+    m_gridView->setSpacing(4);
+    m_gridView->setMouseTracking(true);
+    m_gridView->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_gridView->setSelectionMode(QAbstractItemView::MultiSelection);
+    m_gridView->setItemDelegate(new RecentArtCardDelegate(m_gridView));
+    m_gridView->setModel(m_model);
+
+    connect(m_gridView->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, [this]() { updateSelectionSummary(); });
+    connect(m_gridView, &QListView::doubleClicked, this, [this](const QModelIndex &idx) {
+        if (!idx.isValid()) return;
+        const QString p = idx.data(PickerRolePath).toString();
+        if (!p.isEmpty()) {
+            m_selectedPaths = QStringList{p};
+            accept();
+        }
+    });
+
+    m_emptyLabel = new QLabel(
+        tr("No recent or saved artworks found.\nUse Browse Files… below to pick any image, .kra, GIF, or video."),
+        frame);
+    m_emptyLabel->setAlignment(Qt::AlignCenter);
+    m_emptyLabel->setWordWrap(true);
+    m_emptyLabel->setStyleSheet(QStringLiteral(
+        "color: #8E8E93; font-size: 14px; padding: 36px; background: #14141A; "
+        "border: 1px dashed rgba(255,255,255,22); border-radius: 14px;"));
+
+    root->addWidget(m_gridView, 1);
+    root->addWidget(m_emptyLabel, 1);
+
+    // ===== Footer =====
+    auto *footer = new QHBoxLayout();
+    footer->setSpacing(10);
+
+    auto *browseBtn = new QPushButton(tr("Browse Files…"), frame);
+    browseBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(browseBtn, &QPushButton::clicked, this, [this]() {
+        m_browseRequested = true;
+        reject();
+    });
+
+    m_countLabel = new QLabel(tr("Tap one or more artworks (or double-tap to add)"), frame);
+    m_countLabel->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 12px; background: transparent; border: none;"));
+
+    auto *cancelBtn = new QPushButton(tr("Cancel"), frame);
+    cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+
+    m_addBtn = new QPushButton(tr("Add to Page"), frame);
+    m_addBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    m_addBtn->setEnabled(false);
+    connect(m_addBtn, &QPushButton::clicked, this, [this]() {
+        m_selectedPaths.clear();
+        const QModelIndexList sel = m_gridView->selectionModel()->selectedIndexes();
+        for (const QModelIndex &idx : sel) {
+            const QString p = idx.data(PickerRolePath).toString();
+            if (!p.isEmpty()) m_selectedPaths.append(p);
+        }
+        if (!m_selectedPaths.isEmpty()) {
+            accept();
+        }
+    });
+
+    footer->addWidget(browseBtn);
+    footer->addSpacing(6);
+    footer->addWidget(m_countLabel, 1);
+    footer->addWidget(cancelBtn);
+    footer->addWidget(m_addBtn);
+    root->addLayout(footer);
+
+    populateArtworks();
+    applyFilter(QString());
+    updateSelectionSummary();
+}
+
+void MCanvasRecentArtPickerDialog::populateArtworks()
+{
+    m_entries.clear();
+    QSet<QString> seen;
+
+    auto canonicalKey = [](const QString &p) -> QString {
+        const QFileInfo fi(p);
+        const QString c = fi.canonicalFilePath();
+        return c.isEmpty() ? fi.absoluteFilePath() : c;
+    };
+    auto isInternalBookAsset = [](const QString &p) -> bool {
+        return p.contains(QStringLiteral(".mcb/")) || p.contains(QStringLiteral(".mcb\\"));
+    };
+    auto buildThumb = [](const QString &absPath, const QIcon &fallback) -> QIcon {
+        const QImage img = MCanvasSketchbookStore::loadArtworkOrImageFile(absPath);
+        if (!img.isNull()) {
+            return QIcon(QPixmap::fromImage(img.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+        }
+        if (!fallback.isNull()) return fallback;
+        return KisIconUtils::loadIcon(QStringLiteral("image-x-generic"));
+    };
+
+    // 1. Recent Documents (from Krita's recent model)
+    auto &recentModel = KisRecentDocumentsModelWrapper::instance()->model();
+    for (int r = 0; r < recentModel.rowCount(); ++r) {
+        const QModelIndex srcIdx = recentModel.index(r, 0);
+        const QString path = srcIdx.data(Qt::ToolTipRole).toString();
+        if (path.isEmpty() || isInternalBookAsset(path)) continue;
+        const QFileInfo fi(path);
+        if (!fi.exists() || !fi.isFile()) continue;
+        const QString key = canonicalKey(path);
+        if (seen.contains(key)) continue;
+        seen.insert(key);
+
+        Entry e;
+        const QString title = srcIdx.data(Qt::DisplayRole).toString();
+        e.title = title.isEmpty() ? fi.fileName() : title;
+        e.path = fi.absoluteFilePath();
+        e.folder = fi.dir().dirName();
+        e.thumb = buildThumb(e.path, qvariant_cast<QIcon>(srcIdx.data(Qt::DecorationRole)));
+        e.isAnimated = MCanvasSketchbookStore::isAnimatedArtworkFile(e.path);
+        m_entries.append(e);
+    }
+
+    // 2. Artworks saved inside mCanvas folders (custom sync folder + default Pictures/mCanvas)
+    QStringList dirs;
+    const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
+    if (!customSync.isEmpty()) {
+        dirs.append(QDir(customSync).filePath(QStringLiteral("Artworks")));
+    }
+#ifdef Q_OS_ANDROID
+    QString baseDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (baseDir.isEmpty()) baseDir = QDir::homePath();
+    dirs.append(baseDir + QStringLiteral("/artworks"));
+#else
+    QString baseDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (baseDir.isEmpty()) baseDir = QDir::homePath();
+    dirs.append(baseDir + QStringLiteral("/mCanvas"));
+#endif
+
+    static const QStringList kArtFilters = {
+        QStringLiteral("*.kra"), QStringLiteral("*.krz"), QStringLiteral("*.ora"),
+        QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"),
+        QStringLiteral("*.webp"), QStringLiteral("*.gif"), QStringLiteral("*.psd"),
+        QStringLiteral("*.mp4"), QStringLiteral("*.webm"), QStringLiteral("*.mov")
+    };
+
+    QFileInfoList extra;
+    for (const QString &dPath : dirs) {
+        QDir d(dPath);
+        if (!d.exists()) continue;
+        const QFileInfoList files = d.entryInfoList(kArtFilters, QDir::Files | QDir::Readable, QDir::Time);
+        for (const QFileInfo &fi : files) {
+            const QString abs = fi.absoluteFilePath();
+            if (isInternalBookAsset(abs)) continue;
+            const QString key = canonicalKey(abs);
+            if (seen.contains(key)) continue;
+            seen.insert(key);
+            extra.append(fi);
+        }
+    }
+    std::sort(extra.begin(), extra.end(), [](const QFileInfo &a, const QFileInfo &b) {
+        return a.lastModified() > b.lastModified();
+    });
+
+    for (const QFileInfo &fi : extra) {
+        Entry e;
+        e.title = fi.fileName();
+        e.path = fi.absoluteFilePath();
+        e.folder = fi.dir().dirName();
+        e.thumb = buildThumb(e.path, QIcon());
+        e.isAnimated = MCanvasSketchbookStore::isAnimatedArtworkFile(e.path);
+        m_entries.append(e);
+    }
+}
+
+void MCanvasRecentArtPickerDialog::applyFilter(const QString &query)
+{
+    m_model->clear();
+    const QString q = query.trimmed();
+    for (const Entry &e : m_entries) {
+        if (!q.isEmpty() &&
+            !e.title.contains(q, Qt::CaseInsensitive) &&
+            !e.folder.contains(q, Qt::CaseInsensitive)) {
+            continue;
+        }
+        auto *item = new QStandardItem(e.thumb, e.title);
+        item->setData(e.path, PickerRolePath);
+        item->setData(e.folder, PickerRoleFolder);
+        item->setData(e.isAnimated, PickerRoleAnimated);
+        item->setToolTip(e.path);
+        m_model->appendRow(item);
+    }
+    const bool empty = (m_model->rowCount() == 0);
+    m_gridView->setVisible(!empty);
+    m_emptyLabel->setVisible(empty);
+    updateSelectionSummary();
+}
+
+void MCanvasRecentArtPickerDialog::updateSelectionSummary()
+{
+    const int n = m_gridView && m_gridView->selectionModel()
+                      ? m_gridView->selectionModel()->selectedIndexes().size()
+                      : 0;
+    if (m_addBtn) {
+        m_addBtn->setEnabled(n > 0);
+        m_addBtn->setText(n > 1 ? tr("Add %1 Artworks to Page").arg(n) : tr("Add to Page"));
+    }
+    if (m_countLabel) {
+        m_countLabel->setText(n > 0
+            ? tr("%1 selected · double-tap any card to add immediately").arg(n)
+            : tr("Tap one or more artworks (or double-tap to add)"));
+    }
+}
+
+bool MCanvasRecentArtPickerDialog::eventFilter(QObject *watched, QEvent *event)
 {
 #ifndef Q_OS_ANDROID
     if (watched == m_dragHeader && event->type() == QEvent::MouseButtonPress) {

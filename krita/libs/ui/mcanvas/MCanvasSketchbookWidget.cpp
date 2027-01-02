@@ -3224,6 +3224,8 @@ void MCanvasSketchbookWidget::onImportMediaDialog()
     if (targetPg < 0 || targetPg >= m_doc.pages.size()) targetPg = 0;
 
     int added = 0;
+    int animCount = 0;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
     for (const QString &f : files) {
         MCanvasSketchbookItem item;
         QString err;
@@ -3231,50 +3233,75 @@ void MCanvasSketchbookWidget::onImportMediaDialog()
             // Offset slightly if importing multiple items onto the same page
             item.x = qBound(0.03, item.x + added * 0.03, 0.90 - item.w);
             item.y = qBound(0.03, item.y + added * 0.03, 0.90 - item.h);
+            if (item.kind == MCanvasBookMediaKind::Gif) ++animCount;
             m_doc.pages[targetPg].items.append(item);
             m_stage->setSelectedItem(targetPg, item.id);
             ++added;
         }
     }
+    QApplication::restoreOverrideCursor();
     if (added > 0) {
         markDirty();
         onSave();
         m_stage->refreshAfterEdit();
+        if (animCount > 0) {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Live Animation Added"),
+                animCount == 1 ? tr("Imported animation as a live looping GIF on Page %1.").arg(targetPg + 1)
+                               : tr("Imported %1 items (%2 playing live as GIFs).").arg(added).arg(animCount),
+                MCanvasNoticeKind::Success);
+        }
     }
 }
 
 void MCanvasSketchbookWidget::onImportFromRecents()
 {
-    QMenu menu(this);
-    auto &model = KisRecentDocumentsModelWrapper::instance()->model();
-    const int count = qMin(16, model.rowCount());
-    if (count == 0) {
-        QAction *none = menu.addAction(tr("No recent mCanvas artworks yet"));
-        none->setEnabled(false);
-    } else {
-        for (int r = 0; r < count; ++r) {
-            const QModelIndex idx = model.index(r, 0);
-            const QString title = idx.data(Qt::DisplayRole).toString();
-            const QString path = idx.data(Qt::ToolTipRole).toString();
-            if (path.isEmpty()) continue;
-            QAction *a = menu.addAction(title.isEmpty() ? QFileInfo(path).fileName() : title);
-            connect(a, &QAction::triggered, this, [this, path]() {
-                if (m_stage->viewIndex() < 0 || m_stage->viewIndex() >= m_doc.spreadCount()) {
-                    m_stage->jumpToViewIndex(0, false);
-                }
-                const int targetPg = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
-                MCanvasSketchbookItem item;
-                if (MCanvasSketchbookStore::importMediaIntoBundle(m_doc, path, &item)) {
-                    m_doc.pages[targetPg].items.append(item);
-                    m_stage->setSelectedItem(targetPg, item.id);
-                    markDirty();
-                    onSave();
-                    m_stage->refreshAfterEdit();
-                }
-            });
+    MCanvasRecentArtPickerDialog dlg(this);
+    if (dlg.exec() != QDialog::Accepted) {
+        if (dlg.browseFilesRequested()) {
+            onImportMediaDialog();
+        }
+        return;
+    }
+
+    const QStringList chosen = dlg.selectedPaths();
+    if (chosen.isEmpty()) return;
+
+    if (m_stage->viewIndex() < 0 || m_stage->viewIndex() >= m_doc.spreadCount()) {
+        m_stage->jumpToViewIndex(0, false);
+    }
+    const int targetPg = qBound(0, activeEditPageIndex(), m_doc.pages.size() - 1);
+
+    int added = 0;
+    int animCount = 0;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    for (const QString &path : chosen) {
+        MCanvasSketchbookItem item;
+        QString err;
+        if (MCanvasSketchbookStore::importMediaIntoBundle(m_doc, path, &item, &err)) {
+            item.x = qBound(0.03, item.x + added * 0.03, 0.90 - item.w);
+            item.y = qBound(0.03, item.y + added * 0.03, 0.90 - item.h);
+            if (item.kind == MCanvasBookMediaKind::Gif) ++animCount;
+            m_doc.pages[targetPg].items.append(item);
+            m_stage->setSelectedItem(targetPg, item.id);
+            ++added;
         }
     }
-    menu.exec(QCursor::pos());
+    QApplication::restoreOverrideCursor();
+
+    if (added > 0) {
+        markDirty();
+        onSave();
+        m_stage->refreshAfterEdit();
+        MCanvasNotificationManager::instance()->notify(
+            animCount > 0 ? tr("Live Animation Added") : tr("Artwork Added"),
+            animCount > 0
+                ? (added == 1 ? tr("Imported animation as a live looping GIF on Page %1.").arg(targetPg + 1)
+                              : tr("Added %1 artworks (%2 playing live as GIFs) to Page %3.").arg(added).arg(animCount).arg(targetPg + 1))
+                : (added == 1 ? tr("Added artwork to Page %1.").arg(targetPg + 1)
+                              : tr("Added %1 artworks to Page %2.").arg(added).arg(targetPg + 1)),
+            MCanvasNoticeKind::Success);
+    }
 }
 
 void MCanvasSketchbookWidget::onAddTextNote()

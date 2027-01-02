@@ -9,6 +9,7 @@
 #include "MCanvasSketchbookModel.h"
 
 #include <QDialog>
+#include <QIcon>
 #include <QImage>
 
 class QButtonGroup;
@@ -17,10 +18,12 @@ class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
+class QListView;
 class QPushButton;
 class QSlider;
 class QSpinBox;
 class QStackedWidget;
+class QStandardItemModel;
 class QWidget;
 
 /**
@@ -186,6 +189,49 @@ private:
     QComboBox *m_unitCombo {nullptr};
     QDoubleSpinBox *m_dpiSpin {nullptr};
     QComboBox *m_resizeModeCombo {nullptr};
+};
+
+/**
+ * Visual thumbnail gallery popup (matching the Landing Page cards) for picking
+ * one or more recent / saved artworks (including animated .kra -> live GIF)
+ * to add onto a Sketchbook page.
+ */
+class MCanvasRecentArtPickerDialog : public QDialog
+{
+    Q_OBJECT
+
+public:
+    explicit MCanvasRecentArtPickerDialog(QWidget *parent = nullptr);
+
+    QStringList selectedPaths() const { return m_selectedPaths; }
+    bool browseFilesRequested() const { return m_browseRequested; }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
+    void populateArtworks();
+    void applyFilter(const QString &query);
+    void updateSelectionSummary();
+
+    QWidget *m_dragHeader {nullptr};
+    QLineEdit *m_searchEdit {nullptr};
+    QListView *m_gridView {nullptr};
+    QStandardItemModel *m_model {nullptr};
+    QLabel *m_emptyLabel {nullptr};
+    QLabel *m_countLabel {nullptr};
+    QPushButton *m_addBtn {nullptr};
+
+    struct Entry {
+        QString title;
+        QString path;
+        QString folder;
+        QIcon thumb;
+        bool isAnimated {false};
+    };
+    QList<Entry> m_entries;
+    QStringList m_selectedPaths;
+    bool m_browseRequested {false};
 };
 
 #endif // MCANVAS_SKETCHBOOK_DIALOGS_H

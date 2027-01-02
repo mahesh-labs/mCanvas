@@ -336,7 +336,8 @@ MCanvasToastHost::MCanvasToastHost(QWidget *parent)
     setAttribute(Qt::WA_TranslucentBackground, true);
     m_layout = new QVBoxLayout(this);
     m_layout->setContentsMargins(0, 0, 0, 0);
-    m_layout->setSpacing(8);
+    m_layout->setSpacing(10);
+    m_layout->setSizeConstraint(QLayout::SetMinimumSize);
     hide();
 }
 
@@ -351,44 +352,54 @@ void MCanvasToastHost::showToast(const MCanvasNotificationItem &item)
     }
 
     const MCanvasTheme::StyleConfig style = MCanvasTheme::loadConfig();
-    const int cardR = qBound(4, qRound(style.boxRadius * 0.72), 18);
+    const int cardR = qBound(8, qRound(style.boxRadius * 0.72), 18);
     const QColor badgeCol = kindColor(item.kind);
     const bool isLight = (style.themeMode == MCanvasTheme::StudioLight);
 
     auto *toast = new QFrame(this);
+    toast->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    toast->setMinimumHeight(56);
     toast->setStyleSheet(QStringLiteral(
-        "QFrame { background-color: %1; border: 1px solid %2; border-radius: %3px; }")
-        .arg(isLight ? QStringLiteral("rgba(255,255,255,246)") : QStringLiteral("rgba(24,24,32,246)"),
-             isLight ? QStringLiteral("rgba(0,0,0,28)") : QStringLiteral("rgba(255,255,255,34)"))
+        "QFrame { background-color: %1; border: 1px solid %2; border-radius: %3px; padding: 0px; margin: 0px; }")
+        .arg(isLight ? QStringLiteral("rgba(255,255,255,248)") : QStringLiteral("rgba(24,24,32,248)"),
+             isLight ? QStringLiteral("rgba(0,0,0,28)") : QStringLiteral("rgba(255,255,255,36)"))
         .arg(cardR));
 
     auto *row = new QHBoxLayout(toast);
-    row->setContentsMargins(12, 10, 10, 10);
-    row->setSpacing(10);
+    row->setContentsMargins(14, 12, 12, 12);
+    row->setSpacing(12);
 
     auto *badge = new QLabel(kindGlyph(item.kind), toast);
-    badge->setFixedSize(28, 28);
+    badge->setFixedSize(30, 30);
     badge->setAlignment(Qt::AlignCenter);
     badge->setStyleSheet(QStringLiteral(
-        "background-color: %1; color: #FFFFFF; border-radius: 14px; font-size: 13px; font-weight: 700; border: none;")
+        "background-color: %1; color: #FFFFFF; border-radius: 15px; font-size: 13px; "
+        "font-weight: 700; border: none; padding: 0px; margin: 0px;")
         .arg(badgeCol.name()));
-    row->addWidget(badge, 0, Qt::AlignTop);
+    row->addWidget(badge, 0, Qt::AlignVCenter);
 
     auto *textCol = new QVBoxLayout();
     textCol->setContentsMargins(0, 0, 0, 0);
-    textCol->setSpacing(2);
+    textCol->setSpacing(3);
 
     auto *titleLbl = new QLabel(item.title, toast);
+    titleLbl->setWordWrap(true);
+    titleLbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    titleLbl->setMinimumHeight(18);
     titleLbl->setStyleSheet(QStringLiteral(
-        "color: %1; font-size: 13px; font-weight: 700; background: transparent; border: none;")
+        "color: %1; font-size: 13px; font-weight: 700; background: transparent; "
+        "border: none; padding: 0px; margin: 0px;")
         .arg(isLight ? QStringLiteral("#1C1C1E") : QStringLiteral("#FFFFFF")));
     textCol->addWidget(titleLbl);
 
     if (!item.message.isEmpty()) {
         auto *msgLbl = new QLabel(item.message, toast);
         msgLbl->setWordWrap(true);
+        msgLbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+        msgLbl->setMinimumHeight(16);
         msgLbl->setStyleSheet(QStringLiteral(
-            "color: %1; font-size: 12px; background: transparent; border: none;")
+            "color: %1; font-size: 12px; background: transparent; "
+            "border: none; padding: 0px; margin: 0px;")
             .arg(isLight ? QStringLiteral("#4B5563") : QStringLiteral("#D1D1D6")));
         textCol->addWidget(msgLbl);
     }
@@ -421,15 +432,15 @@ void MCanvasToastHost::showToast(const MCanvasNotificationItem &item)
     }
 
     auto *closeBtn = new QToolButton(toast);
-    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), false, 14));
+    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 14));
     closeBtn->setIconSize(QSize(14, 14));
     closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
     closeBtn->setFixedSize(26, 26);
     closeBtn->setStyleSheet(QStringLiteral(
-        "QToolButton { background: transparent; color: #8E8E93; border: none; border-radius: 13px; font-size: 12px; }"
+        "QToolButton { background: transparent; color: #8E8E93; border: none; border-radius: 13px; padding: 0px; }"
         "QToolButton:hover { background: rgba(255,255,255,20); color: #FFFFFF; }"));
     connect(closeBtn, &QToolButton::clicked, toast, dismissToast);
-    row->addWidget(closeBtn, 0, Qt::AlignTop);
+    row->addWidget(closeBtn, 0, Qt::AlignVCenter);
 
     m_layout->addWidget(toast);
     show();
@@ -457,12 +468,39 @@ void MCanvasToastHost::repositionInParent()
     if (!p || !isVisible()) {
         return;
     }
-    const int margin = 14;
-    const int targetW = qBound(260, qMin(380, p->width() - 2 * margin), p->width() - 2 * margin);
+    const int margin = 16;
+    const int availW = qMax(260, p->width() - 2 * margin);
+    const int targetW = qMin(400, availW);
     setFixedWidth(targetW);
-    adjustSize();
-    const int x = (p->width() - width()) / 2;
-    const int y = 66;
+
+    // Measure every child toast at the exact target width so multi-line wrapped text never clips!
+    int totalH = 0;
+    const int spacing = m_layout->spacing();
+    int visibleCount = 0;
+    for (int i = 0; i < m_layout->count(); ++i) {
+        QWidget *w = m_layout->itemAt(i)->widget();
+        if (!w) continue;
+        w->setFixedWidth(targetW);
+        if (w->layout()) {
+            w->layout()->activate();
+        }
+        const int h = w->hasHeightForWidth()
+                          ? qMax(w->minimumHeight(), w->heightForWidth(targetW))
+                          : qMax(w->minimumHeight(), w->sizeHint().height());
+        w->setFixedHeight(h);
+        if (visibleCount > 0) {
+            totalH += spacing;
+        }
+        totalH += h;
+        ++visibleCount;
+    }
+    m_layout->activate();
+    const int finalH = qMax(56, totalH);
+    setFixedHeight(finalH);
+    resize(targetW, finalH);
+
+    const int x = (p->width() - targetW) / 2;
+    const int y = 68;
     move(qMax(margin, x), y);
     raise();
 }
