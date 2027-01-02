@@ -3705,8 +3705,8 @@ void MCanvasOverlay::startStudioRecording(bool liveScreenMode)
     }
     updateGeometry();
 
-    // Screen mode captures at ~12 fps (83ms); Canvas Timelapse polls at 500ms and captures whenever strokes finish
-    m_recTimer->start(liveScreenMode ? 83 : 500);
+    // Screen mode captures at ~12 fps (83ms); Canvas Timelapse polls at 250ms and captures every visual change even mid-stroke!
+    m_recTimer->start(liveScreenMode ? 83 : 250);
     // Capture initial frame 0 right away!
     captureStudioRecordingFrame();
 
@@ -3767,7 +3767,7 @@ void MCanvasOverlay::captureStudioRecordingFrame()
     const int ss = totalSec % 60;
 
     // Gentle 1Hz red dot pulse
-    const int pulseMod = m_recLiveScreenMode ? 6 : 1;
+    const int pulseMod = m_recLiveScreenMode ? 6 : 2;
     if (!m_recPaused && (m_recTickCounter % pulseMod == 0)) {
         m_recPulseOn = !m_recPulseOn;
         if (m_recDot) {
@@ -3787,7 +3787,6 @@ void MCanvasOverlay::captureStudioRecordingFrame()
 
     QImage frameImg;
     if (m_recLiveScreenMode) {
-        // Live real-time window capture (temporarily hide red pill? No, keep non-intrusive grab)
         const QPixmap pm = m_mainWindow->grab();
         if (pm.isNull()) return;
         frameImg = pm.toImage();
@@ -3799,12 +3798,19 @@ void MCanvasOverlay::captureStudioRecordingFrame()
         KisDocument *doc = m_mainWindow->activeView()->document();
         KisImageSP img = doc->image();
         if (!img || !img->projection()) return;
-        // Skip capturing while user is actively mid-stroke or image is busy
-        if (QApplication::mouseButtons() != Qt::NoButton || !img->isIdle()) return;
 
-        // Fast change detection: hash a tiny 48x48 preview thumbnail to avoid saving duplicate frames when idle!
-        const QImage raw = img->projection()->convertToQImage(nullptr, img->bounds());
+        // Safe non-blocking snapshot even while drawing continuous strokes (same pattern as Krita's native Recorder):
+        // immediateLockForReadOnly() -> rough clone -> immediate unlock!
+        img->immediateLockForReadOnly();
+        KisPaintDeviceSP snapDev = new KisPaintDevice(img->colorSpace());
+        snapDev->makeCloneFromRough(img->projection(), img->bounds());
+        const QRect imgBounds = img->bounds();
+        img->unlock();
+
+        QImage raw = snapDev->convertToQImage(nullptr, imgBounds);
         if (raw.isNull()) return;
+
+        // Fast change detection: hash a tiny 48x48 preview thumbnail to skip identical idle frames!
         const QImage thumb = raw.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
                                  .convertToFormat(QImage::Format_RGB32);
         const QByteArray hash = QCryptographicHash::hash(
@@ -3814,9 +3820,18 @@ void MCanvasOverlay::captureStudioRecordingFrame()
             return;
         }
         m_recLastFrameHash = hash;
-        frameImg = raw;
-        if (frameImg.width() > 1920 || frameImg.height() > 1920) {
-            frameImg = frameImg.scaled(1920, 1920, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+
+        if (raw.width() > 1920 || raw.height() > 1920) {
+            raw = raw.scaled(1920, 1920, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        // Flatten alpha onto crisp white before JPEG encoding so transparent canvases never turn black
+        if (raw.hasAlphaChannel()) {
+            frameImg = QImage(raw.size(), QImage::Format_RGB32);
+            frameImg.fill(Qt::white);
+            QPainter fp(&frameImg);
+            fp.drawImage(0, 0, raw);
+        } else {
+            frameImg = raw;
         }
     }
 
@@ -3830,6 +3845,23 @@ void MCanvasOverlay::captureStudioRecordingFrame()
 void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
 {
     closePopover();
+
+    // If user clicked "Export Recorded Timelapse" while still recording, flush & stop cleanly first!
+    QString effectivePreselected = preselectedDir.trimmed();
+    if (m_recActive) {
+        if (!m_recLiveScreenMode && !m_recPaused) {
+            m_recLastFrameHash.clear();
+            captureStudioRecordingFrame();
+        }
+        m_recTimer->stop();
+        m_recActive = false;
+        m_recPaused = false;
+        if (m_recPill) m_recPill->hide();
+        if (effectivePreselected.isEmpty() && !m_recSessionDir.isEmpty()) {
+            effectivePreselected = m_recSessionDir;
+        }
+    }
+
     const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
     if (ffmpeg.isEmpty()) {
         MCanvasNotificationManager::instance()->notify(
@@ -3839,8 +3871,78 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
         return;
     }
 
-    // Auto-discover latest recording folder across mCanvas Recordings, Krita Recorder config, and legacy ~/KritaRecorder
-    QString detectedDir = preselectedDir.trimmed();
+    const QStringList imgFilters = {
+        QStringLiteral("*.jpg"), QStringLiteral("*.JPG"),
+        QStringLiteral("*.jpeg"), QStringLiteral("*.JPEG"),
+        QStringLiteral("*.png"), QStringLiteral("*.PNG"),
+        QStringLiteral("*.webp"), QStringLiteral("*.WEBP")
+    };
+
+    // Helper: resolve either a folder directly containing frames OR a parent folder (e.g. ~/Pictures/mCanvas/Recordings)
+    // to its newest session subfolder containing frames!
+    auto resolveFramesDir = [&](const QString &rawDir, QStringList *outFrames) -> QString {
+        if (outFrames) outFrames->clear();
+        const QString clean = rawDir.trimmed();
+        if (clean.isEmpty()) return QString();
+        QDir d(clean);
+        if (!d.exists()) return QString();
+        QStringList direct = d.entryList(imgFilters, QDir::Files, QDir::Name);
+        if (!direct.isEmpty()) {
+            if (outFrames) *outFrames = direct;
+            return d.absolutePath();
+        }
+        // Check newest child subfolder that holds image frames (so picking the root Recordings folder still works!)
+        const QFileInfoList subs = d.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
+        for (const QFileInfo &sd : subs) {
+            QDir subDir(sd.absoluteFilePath());
+            QStringList subFrames = subDir.entryList(imgFilters, QDir::Files, QDir::Name);
+            if (!subFrames.isEmpty()) {
+                if (outFrames) *outFrames = subFrames;
+                return subDir.absolutePath();
+            }
+        }
+        return QString();
+    };
+
+    // Collect all recording sessions across mCanvas Recordings, Krita Recorder config, and legacy ~/KritaRecorder
+    struct RecSessionInfo {
+        QString dirPath;
+        QString label;
+        int frameCount {0};
+        QDateTime mtime;
+    };
+    QList<RecSessionInfo> sessions;
+    QSet<QString> seenDirs;
+
+    auto addSessionIfValid = [&](const QString &dirPath) {
+        if (dirPath.isEmpty()) return;
+        QDir d(dirPath);
+        if (!d.exists()) return;
+        const QString abs = d.absolutePath();
+        if (seenDirs.contains(abs)) return;
+        const QStringList fl = d.entryList(imgFilters, QDir::Files, QDir::Name);
+        if (fl.isEmpty()) return;
+        seenDirs.insert(abs);
+        const QFileInfo fi(abs);
+        RecSessionInfo info;
+        info.dirPath = abs;
+        info.frameCount = fl.size();
+        info.mtime = fi.lastModified();
+        info.label = QStringLiteral("%1  (%2 frames · %3)")
+                         .arg(fi.fileName())
+                         .arg(fl.size())
+                         .arg(info.mtime.toString(QStringLiteral("MMM d, HH:mm")));
+        sessions.append(info);
+    };
+
+    if (!effectivePreselected.isEmpty()) {
+        QStringList preFrames;
+        const QString resolved = resolveFramesDir(effectivePreselected, &preFrames);
+        if (!resolved.isEmpty()) {
+            addSessionIfValid(resolved);
+        }
+    }
+
     QStringList searchRoots;
     searchRoots.append(recordingsRootDir());
     KConfigGroup recCfg = KSharedConfig::openConfig()->group(QString());
@@ -3848,28 +3950,29 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
     if (!kritaRecDir.isEmpty()) searchRoots.append(kritaRecDir);
     searchRoots.append(QDir::home().filePath(QStringLiteral("KritaRecorder")));
 
-    if (detectedDir.isEmpty()) {
-        QDateTime newestTime;
-        for (const QString &rootPath : searchRoots) {
-            QDir baseDir(rootPath);
-            if (!baseDir.exists()) continue;
-            const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
-            for (const QFileInfo &sd : subdirs) {
-                QDir d(sd.absoluteFilePath());
-                if (!d.entryList({QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"), QStringLiteral("*.png")}, QDir::Files).isEmpty()) {
-                    if (!newestTime.isValid() || sd.lastModified() > newestTime) {
-                        newestTime = sd.lastModified();
-                        detectedDir = sd.absoluteFilePath();
-                    }
-                    break;
-                }
-            }
+    for (const QString &rootPath : searchRoots) {
+        QDir baseDir(rootPath);
+        if (!baseDir.exists()) continue;
+        addSessionIfValid(baseDir.absolutePath());
+        const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);
+        for (const QFileInfo &sd : subdirs) {
+            addSessionIfValid(sd.absoluteFilePath());
         }
     }
 
+    std::sort(sessions.begin(), sessions.end(), [&](const RecSessionInfo &a, const RecSessionInfo &b) {
+        if (!effectivePreselected.isEmpty()) {
+            if (a.dirPath == effectivePreselected) return true;
+            if (b.dirPath == effectivePreselected) return false;
+        }
+        return a.mtime > b.mtime;
+    });
+
+    const QString detectedDir = !sessions.isEmpty() ? sessions.first().dirPath : effectivePreselected;
+
     QDialog dlg(m_mainWindow);
     dlg.setWindowTitle(tr("Export Recording / Social Timelapse"));
-    dlg.setMinimumWidth(480);
+    dlg.setMinimumWidth(520);
     auto *vLay = new QVBoxLayout(&dlg);
     vLay->setContentsMargins(20, 16, 20, 18);
     vLay->setSpacing(12);
@@ -3879,19 +3982,31 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
     hint->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 12px; background: transparent;"));
     vLay->addWidget(hint);
 
+    // Quick session selector dropdown listing all captured recordings
+    QComboBox *sessionCombo = nullptr;
+    if (!sessions.isEmpty()) {
+        auto *sessRow = new QHBoxLayout();
+        sessRow->addWidget(new QLabel(tr("Recording:"), &dlg));
+        sessionCombo = new QComboBox(&dlg);
+        for (const RecSessionInfo &s : sessions) {
+            sessionCombo->addItem(s.label, s.dirPath);
+        }
+        sessRow->addWidget(sessionCombo, 1);
+        vLay->addLayout(sessRow);
+    }
+
     auto *dirRow = new QHBoxLayout();
     auto *dirEdit = new QLineEdit(detectedDir, &dlg);
     dirEdit->setPlaceholderText(tr("Select recording folder containing .jpg/.png frames…"));
     auto *browseBtn = new QPushButton(tr("Browse…"), &dlg);
     browseBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
-    connect(browseBtn, &QPushButton::clicked, &dlg, [&]() {
-        const QString picked = QFileDialog::getExistingDirectory(&dlg, tr("Select Recording Frames Folder"),
-                                                                 dirEdit->text().isEmpty() ? recordingsRootDir() : dirEdit->text());
-        if (!picked.isEmpty()) dirEdit->setText(picked);
-    });
     dirRow->addWidget(dirEdit, 1);
     dirRow->addWidget(browseBtn);
     vLay->addLayout(dirRow);
+
+    auto *frameStatusLbl = new QLabel(&dlg);
+    frameStatusLbl->setWordWrap(true);
+    vLay->addWidget(frameStatusLbl);
 
     auto *aspectCombo = new QComboBox(&dlg);
     aspectCombo->addItem(tr("Native Aspect (Keep Original Proportions)"), QSize(0, 0));
@@ -3904,12 +4019,22 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
     auto *fpsRow = new QHBoxLayout();
     fpsRow->addWidget(new QLabel(tr("Frame Rate:"), &dlg));
     auto *fpsCombo = new QComboBox(&dlg);
-    fpsCombo->addItem(tr("12 fps (Live Screen Real-Time)"), 12);
-    fpsCombo->addItem(tr("15 fps (Relaxed Timelapse)"), 15);
+    fpsCombo->addItem(tr("6 fps (Slow / Short Sketch)"), 6);
+    fpsCombo->addItem(tr("12 fps (Live Screen / Relaxed)"), 12);
+    fpsCombo->addItem(tr("15 fps (Smooth Timelapse)"), 15);
     fpsCombo->addItem(tr("24 fps (Cinema)"), 24);
     fpsCombo->addItem(tr("30 fps (Standard Social)"), 30);
     fpsCombo->addItem(tr("60 fps (Ultra Fast)"), 60);
-    fpsCombo->setCurrentIndex(m_recLiveScreenMode ? 0 : 3);
+    const int initialFrames = !sessions.isEmpty() ? sessions.first().frameCount : 0;
+    if (m_recLiveScreenMode) {
+        fpsCombo->setCurrentIndex(1); // 12 fps
+    } else if (initialFrames > 0 && initialFrames < 18) {
+        fpsCombo->setCurrentIndex(0); // 6 fps so short sketches play clearly!
+    } else if (initialFrames > 0 && initialFrames < 60) {
+        fpsCombo->setCurrentIndex(2); // 15 fps
+    } else {
+        fpsCombo->setCurrentIndex(4); // 30 fps
+    }
     fpsRow->addWidget(fpsCombo, 1);
     vLay->addLayout(fpsRow);
 
@@ -3935,19 +4060,53 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
     btnRow->addWidget(exportBtn);
     vLay->addLayout(btnRow);
 
+    auto refreshStatus = [&]() {
+        QStringList found;
+        const QString resolved = resolveFramesDir(dirEdit->text(), &found);
+        if (!resolved.isEmpty() && !found.isEmpty()) {
+            frameStatusLbl->setStyleSheet(QStringLiteral("color: #34D399; font-size: 12px; font-weight: 600; background: transparent;"));
+            frameStatusLbl->setText(tr("✓ Ready: %1 frames found in %2").arg(found.size()).arg(QFileInfo(resolved).fileName()));
+            exportBtn->setEnabled(true);
+        } else {
+            frameStatusLbl->setStyleSheet(QStringLiteral("color: #F59E0B; font-size: 12px; font-weight: 600; background: transparent;"));
+            frameStatusLbl->setText(tr("⚠ No image frames found in this folder. Start Canvas Timelapse or Live Screen Recording first, or select a session folder."));
+            exportBtn->setEnabled(false);
+        }
+    };
+
+    if (sessionCombo) {
+        connect(sessionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int idx) {
+            if (idx >= 0) {
+                dirEdit->setText(sessionCombo->itemData(idx).toString());
+                refreshStatus();
+            }
+        });
+    }
+    connect(dirEdit, &QLineEdit::textChanged, &dlg, [&]() { refreshStatus(); });
+    connect(browseBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString picked = QFileDialog::getExistingDirectory(&dlg, tr("Select Recording Frames Folder"),
+                                                                 dirEdit->text().isEmpty() ? recordingsRootDir() : dirEdit->text());
+        if (!picked.isEmpty()) {
+            QStringList dummy;
+            const QString resolved = resolveFramesDir(picked, &dummy);
+            dirEdit->setText(resolved.isEmpty() ? picked : resolved);
+            refreshStatus();
+        }
+    });
+    refreshStatus();
+
     if (dlg.exec() != QDialog::Accepted) return;
 
-    const QString srcDir = dirEdit->text().trimmed();
-    QDir fd(srcDir);
-    const QStringList frames = fd.entryList({QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"), QStringLiteral("*.png")},
-                                            QDir::Files, QDir::Name);
-    if (frames.isEmpty()) {
+    QStringList frames;
+    const QString resolvedDir = resolveFramesDir(dirEdit->text(), &frames);
+    if (resolvedDir.isEmpty() || frames.isEmpty()) {
         MCanvasNotificationManager::instance()->notify(
             tr("No Frames Found"),
             tr("Start Canvas Timelapse or Live Screen Recording first, or choose a folder with image frames."),
             MCanvasNoticeKind::Warning);
         return;
     }
+    QDir fd(resolvedDir);
 
     const QSize outSz = aspectCombo->currentData().toSize();
     const int fps = fpsCombo->currentData().toInt();
