@@ -121,6 +121,8 @@ private Q_SLOTS:
     void captureStudioRecordingFrame();
     void openQuickExportSheet();
     void openOnionSkinMenu();
+    void openTimelineAudioMenu();
+    void refreshTimelineAudioWaveform();
     void openDocumentPageProperties();
     void openSketchbookPageInStudio(const MCanvasSketchbookDoc &bookDoc,
                                     int pageIndex);
@@ -329,7 +331,17 @@ private:
     QComboBox *m_timelineThumbCombo {nullptr};
     QToolButton *m_prevKeyframeBtn {nullptr};
     QToolButton *m_nextKeyframeBtn {nullptr};
+    QToolButton *m_addBlankFrameBtn {nullptr};
+    QToolButton *m_addDupFrameBtn {nullptr};
+    QToolButton *m_addHoldFrameBtn {nullptr};
+    QToolButton *m_pegbarFlipBtn {nullptr};
+    QToolButton *m_audioTrackBtn {nullptr};
     QToolButton *m_onionSkinBtn {nullptr};
+    QWidget *m_audioWaveStrip {nullptr};
+    QVector<qreal> m_audioWavePeaks;
+    QString m_audioWaveTrackName;
+    bool m_pegbarDragging {false};
+    int m_pegbarLastStepX {0};
     int m_timelineThumbMode {0}; // 0=No, 1=Small, 2=Medium, 3=Large
     int m_timelineDrawerHeight {220}; // Unified height preserved across Timeline <-> Curves
     bool m_timelineResizing {false};

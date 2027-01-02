@@ -1448,6 +1448,60 @@ void MCanvasOverlay::buildTimelineDrawer()
     });
     topLayout->addWidget(m_nextKeyframeBtn, 0, Qt::AlignVCenter);
 
+    // 1-Tap Timing Helpers (+Blank, +Dup, +Hold) & Animator's Pegbar Flip-Scrubbing + Audio Waveform
+    m_addBlankFrameBtn = new QToolButton(topRow);
+    m_addBlankFrameBtn->setText(tr("+Blank"));
+    m_addBlankFrameBtn->setToolTip(tr("Insert Blank Keyframe at Playhead"));
+    m_addBlankFrameBtn->setCursor(Qt::PointingHandCursor);
+    m_addBlankFrameBtn->setStyleSheet(animMiniBtnQss);
+    connect(m_addBlankFrameBtn, &QToolButton::clicked, this, [this]() {
+        if (QAction *a = findAction(QStringLiteral("add_blank_frame"))) a->trigger();
+    });
+    topLayout->addWidget(m_addBlankFrameBtn, 0, Qt::AlignVCenter);
+
+    m_addDupFrameBtn = new QToolButton(topRow);
+    m_addDupFrameBtn->setText(tr("+Dup"));
+    m_addDupFrameBtn->setToolTip(tr("Duplicate Current Keyframe"));
+    m_addDupFrameBtn->setCursor(Qt::PointingHandCursor);
+    m_addDupFrameBtn->setStyleSheet(animMiniBtnQss);
+    connect(m_addDupFrameBtn, &QToolButton::clicked, this, [this]() {
+        if (QAction *a = findAction(QStringLiteral("add_duplicate_frame"))) a->trigger();
+    });
+    topLayout->addWidget(m_addDupFrameBtn, 0, Qt::AlignVCenter);
+
+    m_addHoldFrameBtn = new QToolButton(topRow);
+    m_addHoldFrameBtn->setText(tr("+Hold"));
+    m_addHoldFrameBtn->setToolTip(tr("Extend Hold Frame (+1 frame • Right-click for +2 hold)"));
+    m_addHoldFrameBtn->setCursor(Qt::PointingHandCursor);
+    m_addHoldFrameBtn->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_addHoldFrameBtn->setStyleSheet(animMiniBtnQss);
+    connect(m_addHoldFrameBtn, &QToolButton::clicked, this, [this]() {
+        if (QAction *a = findAction(QStringLiteral("insert_hold_frame"))) a->trigger();
+    });
+    connect(m_addHoldFrameBtn, &QToolButton::customContextMenuRequested, this, [this]() {
+        if (QAction *a = findAction(QStringLiteral("insert_hold_frame"))) {
+            a->trigger();
+            a->trigger();
+        }
+    });
+    topLayout->addWidget(m_addHoldFrameBtn, 0, Qt::AlignVCenter);
+
+    m_pegbarFlipBtn = new QToolButton(topRow);
+    m_pegbarFlipBtn->setText(tr("⇄ Flip"));
+    m_pegbarFlipBtn->setToolTip(tr("Animator's Pegbar: Press & drag left/right to rapidly flip frames!"));
+    m_pegbarFlipBtn->setCursor(Qt::SizeHorCursor);
+    m_pegbarFlipBtn->setStyleSheet(animMiniBtnQss);
+    m_pegbarFlipBtn->installEventFilter(this);
+    topLayout->addWidget(m_pegbarFlipBtn, 0, Qt::AlignVCenter);
+
+    m_audioTrackBtn = new QToolButton(topRow);
+    m_audioTrackBtn->setText(tr("♪ Audio"));
+    m_audioTrackBtn->setToolTip(tr("Load / Clear Lip-Sync Audio Track & Waveform Strip"));
+    m_audioTrackBtn->setCursor(Qt::PointingHandCursor);
+    m_audioTrackBtn->setStyleSheet(animMiniBtnQss);
+    connect(m_audioTrackBtn, &QToolButton::clicked, this, &MCanvasOverlay::openTimelineAudioMenu);
+    topLayout->addWidget(m_audioTrackBtn, 0, Qt::AlignVCenter);
+
     m_onionSkinBtn = new QToolButton(topRow);
     m_onionSkinBtn->setText(tr("Onion ▾"));
     m_onionSkinBtn->setToolTip(tr("Toggle Onion Skin • Tap for Past/Future Frame & Tint Settings"));
@@ -1475,6 +1529,13 @@ void MCanvasOverlay::buildTimelineDrawer()
     topLayout->addWidget(m_timelineCloseBtn, 0, Qt::AlignVCenter);
 
     root->addWidget(topRow);
+
+    // Compact Audio Waveform Strip (visible automatically when an audio track is loaded!)
+    m_audioWaveStrip = new QWidget(m_timelineDrawer);
+    m_audioWaveStrip->setFixedHeight(22);
+    m_audioWaveStrip->installEventFilter(this);
+    m_audioWaveStrip->hide();
+    root->addWidget(m_audioWaveStrip);
 
     auto *bodyHost = new QWidget(m_timelineDrawer);
     m_timelineBodyLayout = new QHBoxLayout(bodyHost);
@@ -3375,6 +3436,92 @@ void MCanvasOverlay::applyWorkspacePreset(const QString &presetId)
         MCanvasNotificationManager::instance()->notify(
             tr("Minimal Focus"), tr("Pure canvas active — tap top-left or 4-finger tap to restore."), MCanvasNoticeKind::Info);
     }
+}
+
+void MCanvasOverlay::openTimelineAudioMenu()
+{
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) return;
+    KisDocument *doc = m_mainWindow->activeView()->document();
+
+    QMenu menu(m_mainWindow);
+    QAction *loadAct = menu.addAction(tr("Load Audio Track (.wav / .mp3 / .ogg)…"));
+    connect(loadAct, &QAction::triggered, this, [this, doc]() {
+        const QString p = QFileDialog::getOpenFileName(
+            m_mainWindow, tr("Choose Lip-Sync Audio Track"),
+            QStandardPaths::writableLocation(QStandardPaths::MusicLocation),
+            tr("Audio Files (*.wav *.mp3 *.ogg *.flac *.m4a)"));
+        if (p.isEmpty()) return;
+        QVector<QFileInfo> tracks;
+        tracks.append(QFileInfo(p));
+        doc->setAudioTracks(tracks);
+        refreshTimelineAudioWaveform();
+        MCanvasNotificationManager::instance()->notify(
+            tr("Audio Track Loaded"), QFileInfo(p).fileName(), MCanvasNoticeKind::Success);
+    });
+
+    const bool hasAudio = !doc->getAudioTracks().isEmpty();
+    QAction *clearAct = menu.addAction(tr("Remove Audio Track"));
+    clearAct->setEnabled(hasAudio);
+    connect(clearAct, &QAction::triggered, this, [this, doc]() {
+        doc->setAudioTracks(QVector<QFileInfo>());
+        refreshTimelineAudioWaveform();
+    });
+
+    if (m_audioTrackBtn) {
+        menu.exec(m_audioTrackBtn->mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6)));
+    } else {
+        menu.exec(QCursor::pos());
+    }
+}
+
+void MCanvasOverlay::refreshTimelineAudioWaveform()
+{
+    m_audioWavePeaks.clear();
+    m_audioWaveTrackName.clear();
+    if (!m_audioWaveStrip || !m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) {
+        if (m_audioWaveStrip) m_audioWaveStrip->hide();
+        return;
+    }
+    const QVector<QFileInfo> tracks = m_mainWindow->activeView()->document()->getAudioTracks();
+    if (tracks.isEmpty() || !tracks.first().exists()) {
+        m_audioWaveStrip->hide();
+        return;
+    }
+
+    const QString path = tracks.first().absoluteFilePath();
+    m_audioWaveTrackName = tracks.first().fileName();
+    const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (!ffmpeg.isEmpty()) {
+        QProcess proc;
+        proc.start(ffmpeg, {
+            QStringLiteral("-v"), QStringLiteral("quiet"),
+            QStringLiteral("-i"), path,
+            QStringLiteral("-ac"), QStringLiteral("1"),
+            QStringLiteral("-ar"), QStringLiteral("800"),
+            QStringLiteral("-f"), QStringLiteral("u8"),
+            QStringLiteral("pipe:1")
+        });
+        if (proc.waitForFinished(8000)) {
+            const QByteArray raw = proc.readAllStandardOutput();
+            constexpr int kBars = 140;
+            if (raw.size() >= kBars) {
+                m_audioWavePeaks.reserve(kBars);
+                const int chunk = raw.size() / kBars;
+                for (int b = 0; b < kBars; ++b) {
+                    int maxAmp = 0;
+                    const int start = b * chunk;
+                    const int end = qMin(raw.size(), start + chunk);
+                    for (int i = start; i < end; ++i) {
+                        const int amp = qAbs(int(static_cast<unsigned char>(raw[i])) - 128);
+                        if (amp > maxAmp) maxAmp = amp;
+                    }
+                    m_audioWavePeaks.append(qBound(0.06, qreal(maxAmp) / 118.0, 1.0));
+                }
+            }
+        }
+    }
+    m_audioWaveStrip->show();
+    m_audioWaveStrip->update();
 }
 
 void MCanvasOverlay::openOnionSkinMenu()
@@ -5500,6 +5647,67 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
         }
     }
 #endif
+
+    // ===== Animator's Pegbar Flip-Scrubbing & Audio Waveform Strip Paint =====
+    if (watched == m_pegbarFlipBtn) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton) {
+                m_pegbarDragging = true;
+                m_pegbarLastStepX = MCanvasCompat::eventGlobalPos(me).x();
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseMove && m_pegbarDragging) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            const int curX = MCanvasCompat::eventGlobalPos(me).x();
+            const int delta = curX - m_pegbarLastStepX;
+            if (qAbs(delta) >= 14) {
+                const int steps = delta / 14;
+                m_pegbarLastStepX += steps * 14;
+                QAction *a = findAction(steps > 0 ? QStringLiteral("next_frame") : QStringLiteral("previous_frame"));
+                if (a) {
+                    for (int i = 0; i < qAbs(steps); ++i) a->trigger();
+                }
+            }
+            return true;
+        } else if (event->type() == QEvent::MouseButtonRelease && m_pegbarDragging) {
+            m_pegbarDragging = false;
+            return true;
+        }
+    }
+
+    if (watched == m_audioWaveStrip && event->type() == QEvent::Paint) {
+        QPainter p(m_audioWaveStrip);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF r = m_audioWaveStrip->rect().adjusted(1, 1, -1, -1);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(255, 255, 255, 10));
+        p.drawRoundedRect(r, 6.0, 6.0);
+
+        const QColor accent = MCanvasTheme::loadConfig().accentColor;
+        const qreal labelW = 128.0;
+        p.setPen(QColor("#D1D1D6"));
+        QFont f(QStringLiteral("Inter"), 8, QFont::DemiBold);
+        p.setFont(f);
+        p.drawText(QRectF(r.left() + 8, r.top(), labelW - 10, r.height()),
+                   Qt::AlignLeft | Qt::AlignVCenter,
+                   p.fontMetrics().elidedText(QStringLiteral("♪ ") + m_audioWaveTrackName, Qt::ElideRight, int(labelW - 12)));
+
+        if (!m_audioWavePeaks.isEmpty()) {
+            const qreal waveLeft = r.left() + labelW;
+            const qreal waveW = qMax(20.0, r.right() - waveLeft - 8.0);
+            const qreal step = waveW / qreal(m_audioWavePeaks.size());
+            const qreal midY = r.center().y();
+            const qreal maxHalf = r.height() * 0.42;
+            p.setPen(QPen(accent.lighter(120), qMax(1.2, step * 0.55), Qt::SolidLine, Qt::RoundCap));
+            for (int i = 0; i < m_audioWavePeaks.size(); ++i) {
+                const qreal x = waveLeft + (i + 0.5) * step;
+                const qreal h = m_audioWavePeaks[i] * maxHalf;
+                p.drawLine(QPointF(x, midY - h), QPointF(x, midY + h));
+            }
+        }
+        return true;
+    }
 
     // ===== Vertical Drag Resize for Bottom Animation Drawer (Timeline & Curves) =====
     if (m_timelineResizing) {

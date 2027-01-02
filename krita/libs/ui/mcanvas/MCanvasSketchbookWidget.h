@@ -69,6 +69,7 @@ private Q_SLOTS:
     void onSwitchTopMode(int mode); // 0=Cover, 1=Pages, 2=Overview
     void onExportPdf();
     void onExportWeb();
+    void onExportAnimatic();
     void onSelectionChanged(int pageIndex, const QString &itemId);
     void onViewIndexChanged();
     void onActivePageChanged();

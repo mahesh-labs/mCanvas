@@ -15,9 +15,12 @@
 #include "utils/KisRecentDocumentsModelWrapper.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QColorDialog>
+#include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -29,6 +32,7 @@
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLinearGradient>
 #include <QMenu>
 #include <QMimeData>
@@ -2768,6 +2772,7 @@ MCanvasSketchbookWidget::MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWid
     auto *exportMenu = new QMenu(exportBtn);
     exportMenu->addAction(tr("Export as PDF (.pdf)…"), this, &MCanvasSketchbookWidget::onExportPdf);
     exportMenu->addAction(tr("Export Interactive Web Book (.html)…"), this, &MCanvasSketchbookWidget::onExportWeb);
+    exportMenu->addAction(tr("Export Storyboard Animatic (.mp4)…"), this, &MCanvasSketchbookWidget::onExportAnimatic);
     exportBtn->setMenu(exportMenu);
     hLay->addWidget(exportBtn);
 
@@ -3431,6 +3436,98 @@ void MCanvasSketchbookWidget::onExportWeb()
         QDesktopServices::openUrl(QUrl::fromLocalFile(launchFile));
     } else {
         MCanvasNotificationManager::instance()->notify(tr("Web Export Failed"), err, MCanvasNoticeKind::Warning);
+    }
+}
+
+void MCanvasSketchbookWidget::onExportAnimatic()
+{
+    onSave();
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Export Storyboard Animatic (MP4)"));
+    dlg.setMinimumWidth(440);
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->setContentsMargins(20, 16, 20, 18);
+    lay->setSpacing(12);
+
+    auto *hint = new QLabel(tr("Turn your Sketchbook pages into a timed MP4 Storyboard Animatic with smooth crossfades and optional voice/music track."), &dlg);
+    hint->setWordWrap(true);
+    hint->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 12px; background: transparent;"));
+    lay->addWidget(hint);
+
+    auto *resCombo = new QComboBox(&dlg);
+    resCombo->addItem(tr("16:9 HD Landscape (1920×1080)"), QSize(1920, 1080));
+    resCombo->addItem(tr("9:16 Vertical Reels/Shorts (1080×1920)"), QSize(1080, 1920));
+    resCombo->addItem(tr("1:1 Square (1080×1080)"), QSize(1080, 1080));
+    lay->addWidget(resCombo);
+
+    auto *durRow = new QHBoxLayout();
+    durRow->addWidget(new QLabel(tr("Seconds per Page:"), &dlg));
+    auto *durSpin = new QDoubleSpinBox(&dlg);
+    durSpin->setRange(0.5, 15.0);
+    durSpin->setSingleStep(0.5);
+    durSpin->setValue(2.5);
+    durSpin->setSuffix(tr(" sec"));
+    durRow->addWidget(durSpin, 1);
+    lay->addLayout(durRow);
+
+    auto *xfadeCheck = new QCheckBox(tr("Smooth Crossfade Transitions (0.4s)"), &dlg);
+    xfadeCheck->setChecked(true);
+    lay->addWidget(xfadeCheck);
+
+    auto *coverCheck = new QCheckBox(tr("Include Front Cover Title Card"), &dlg);
+    coverCheck->setChecked(true);
+    lay->addWidget(coverCheck);
+
+    auto *audRow = new QHBoxLayout();
+    auto *audEdit = new QLineEdit(&dlg);
+    audEdit->setPlaceholderText(tr("Optional audio / dialogue track (.mp3, .wav, .ogg)…"));
+    auto *audBrowse = new QPushButton(tr("Audio…"), &dlg);
+    audBrowse->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(audBrowse, &QPushButton::clicked, &dlg, [&]() {
+        const QString p = QFileDialog::getOpenFileName(&dlg, tr("Select Audio Track"), QString(), tr("Audio (*.mp3 *.wav *.ogg *.m4a *.flac)"));
+        if (!p.isEmpty()) audEdit->setText(p);
+    });
+    audRow->addWidget(audEdit, 1);
+    audRow->addWidget(audBrowse);
+    lay->addLayout(audRow);
+
+    auto *btnRow = new QHBoxLayout();
+    btnRow->addStretch(1);
+    auto *cancelBtn = new QPushButton(tr("Cancel"), &dlg);
+    cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    auto *goBtn = new QPushButton(tr("Export Animatic MP4…"), &dlg);
+    goBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    connect(goBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    btnRow->addWidget(cancelBtn);
+    btnRow->addWidget(goBtn);
+    lay->addLayout(btnRow);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const QString suggested = QDir(QStandardPaths::writableLocation(QStandardPaths::MoviesLocation))
+                                  .filePath(m_doc.cover.title + QStringLiteral("_Animatic.mp4"));
+    const QString outPath = QFileDialog::getSaveFileName(this, tr("Save Storyboard Animatic"), suggested, tr("MP4 Video (*.mp4)"));
+    if (outPath.isEmpty()) return;
+
+    MCanvasSketchbookExport::AnimaticExportOptions opts;
+    opts.resolution = resCombo->currentData().toSize();
+    opts.secondsPerPage = durSpin->value();
+    opts.crossfade = xfadeCheck->isChecked();
+    opts.includeCover = coverCheck->isChecked();
+    opts.audioFilePath = audEdit->text().trimmed();
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QString err;
+    const bool ok = MCanvasSketchbookExport::exportToAnimatic(m_doc, outPath, opts, &err);
+    QApplication::restoreOverrideCursor();
+
+    if (ok) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Storyboard Animatic Ready!"), tr("Saved %1").arg(QFileInfo(outPath).fileName()), MCanvasNoticeKind::Success);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(outPath).absolutePath()));
+    } else {
+        MCanvasNotificationManager::instance()->notify(tr("Animatic Export Failed"), err, MCanvasNoticeKind::Warning);
     }
 }
 

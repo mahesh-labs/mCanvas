@@ -19,8 +19,12 @@
 #include <QPainterPath>
 #include <QPdfWriter>
 #include <QPixmap>
+#include <QProcess>
 #include <QRandomGenerator>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QtMath>
+#include <functional>
 
 namespace MCanvasSketchbookRender {
 
@@ -1874,6 +1878,164 @@ renderStatic();
     }
     outFile.write(html.toUtf8());
     outFile.close();
+    return true;
+}
+
+bool exportToAnimatic(const MCanvasSketchbookDoc &doc,
+                      const QString &outputMp4Path,
+                      const AnimaticExportOptions &opts,
+                      QString *errorOut)
+{
+    const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (ffmpeg.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("FFmpeg not found on PATH. Install ffmpeg to export Storyboard Animatics.");
+        return false;
+    }
+    if (doc.pages.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Sketchbook has no pages to export.");
+        return false;
+    }
+
+    const int outW = qBound(480, opts.resolution.width() & ~1, 3840);
+    const int outH = qBound(480, opts.resolution.height() & ~1, 2160);
+    const double secPerSlide = qBound(0.5, opts.secondsPerPage, 20.0);
+
+    // Preload cover & all page artwork posters
+    QImage coverImg;
+    if (!doc.cover.coverImageRelPath.isEmpty()) {
+        coverImg = MCanvasSketchbookStore::loadArtworkOrImageFile(doc.assetAbsolutePath(doc.cover.coverImageRelPath));
+    }
+    QHash<QString, QImage> resolved;
+    for (const MCanvasSketchbookPage &pg : doc.pages) {
+        for (const MCanvasSketchbookItem &it : pg.items) {
+            if (it.kind == MCanvasBookMediaKind::TextNote) continue;
+            const QString rel = !it.posterRelPath.isEmpty() ? it.posterRelPath : it.assetRelPath;
+            const QString abs = doc.assetAbsolutePath(rel);
+            if (!abs.isEmpty() && !resolved.contains(it.id)) {
+                QImage im = MCanvasSketchbookStore::loadArtworkOrImageFile(abs);
+                if (!im.isNull()) resolved.insert(it.id, im);
+            }
+        }
+    }
+
+    QTemporaryDir tmpDir;
+    if (!tmpDir.isValid()) {
+        if (errorOut) *errorOut = QStringLiteral("Could not create temporary staging directory.");
+        return false;
+    }
+
+    QStringList slidePaths;
+    auto renderSlideFrame = [&](const QString &name, const std::function<void(QPainter &, const QRectF &)> &drawFn) {
+        QImage frame(outW, outH, QImage::Format_RGB32);
+        frame.fill(QColor(QStringLiteral("#14141B")));
+        QPainter p(&frame);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        const qreal aspect = qreal(qMax(1, doc.pageWidthPx)) / qreal(qMax(1, doc.pageHeightPx));
+        const qreal availW = outW - 96.0;
+        const qreal availH = outH - 80.0;
+        qreal pw = availH * aspect;
+        qreal ph = availH;
+        if (pw > availW) {
+            pw = availW;
+            ph = pw / aspect;
+        }
+        const QRectF pgRect((outW - pw) * 0.5, (outH - ph) * 0.5, pw, ph);
+        drawFn(p, pgRect);
+        p.end();
+        const QString pth = QDir(tmpDir.path()).filePath(name);
+        if (frame.save(pth, "PNG")) {
+            slidePaths.append(pth);
+        }
+    };
+
+    if (opts.includeCover) {
+        renderSlideFrame(QStringLiteral("slide_0000_cover.png"), [&](QPainter &p, const QRectF &r) {
+            MCanvasSketchbookRender::paintFrontCover(p, r, doc, coverImg, true);
+        });
+    }
+    for (int i = 0; i < doc.pages.size(); ++i) {
+        renderSlideFrame(QStringLiteral("slide_%1.png").arg(i + 1, 4, 10, QLatin1Char('0')),
+                         [&](QPainter &p, const QRectF &r) {
+                             MCanvasSketchbookRender::paintPage(p, r, doc, i, resolved,
+                                                                MCanvasSketchbookRender::SpineNone, true, true);
+                         });
+    }
+
+    if (slidePaths.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to render storyboard slides.");
+        return false;
+    }
+
+    QStringList args = {QStringLiteral("-y")};
+    const bool useXfade = opts.crossfade && slidePaths.size() >= 2 && slidePaths.size() <= 40 && secPerSlide >= 1.0;
+    const double fadeDur = 0.4;
+
+    if (useXfade) {
+        for (const QString &sp : slidePaths) {
+            args << QStringLiteral("-loop") << QStringLiteral("1")
+                 << QStringLiteral("-t") << QString::number(secPerSlide, 'f', 2)
+                 << QStringLiteral("-i") << sp;
+        }
+        const bool hasAudio = !opts.audioFilePath.isEmpty() && QFileInfo::exists(opts.audioFilePath);
+        if (hasAudio) {
+            args << QStringLiteral("-i") << opts.audioFilePath;
+        }
+        QString filter;
+        QString prevLabel = QStringLiteral("[0:v]");
+        for (int i = 1; i < slidePaths.size(); ++i) {
+            const double offset = i * (secPerSlide - fadeDur);
+            const QString outLabel = (i == slidePaths.size() - 1) ? QStringLiteral("[vout]") : QStringLiteral("[v%1]").arg(i);
+            filter += QStringLiteral("%1[%2:v]xfade=transition=fade:duration=%3:offset=%4%5;")
+                          .arg(prevLabel).arg(i).arg(fadeDur, 0, 'f', 2).arg(offset, 0, 'f', 2).arg(outLabel);
+            prevLabel = outLabel;
+        }
+        filter += QStringLiteral("[vout]format=yuv420p[vf]");
+        args << QStringLiteral("-filter_complex") << filter
+             << QStringLiteral("-map") << QStringLiteral("[vf]");
+        if (hasAudio) {
+            args << QStringLiteral("-map") << QStringLiteral("%1:a").arg(slidePaths.size())
+                 << QStringLiteral("-c:a") << QStringLiteral("aac")
+                 << QStringLiteral("-shortest");
+        }
+    } else {
+        const QString listPath = QDir(tmpDir.path()).filePath(QStringLiteral("animatic_list.txt"));
+        QFile lf(listPath);
+        if (lf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            for (const QString &sp : slidePaths) {
+                QString esc = sp;
+                esc.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+                lf.write(QStringLiteral("file '%1'\nduration %2\n").arg(esc).arg(secPerSlide, 0, 'f', 3).toUtf8());
+            }
+            QString escLast = slidePaths.last();
+            escLast.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+            lf.write(QStringLiteral("file '%1'\n").arg(escLast).toUtf8());
+            lf.close();
+        }
+        args << QStringLiteral("-f") << QStringLiteral("concat")
+             << QStringLiteral("-safe") << QStringLiteral("0")
+             << QStringLiteral("-i") << listPath;
+        const bool hasAudio = !opts.audioFilePath.isEmpty() && QFileInfo::exists(opts.audioFilePath);
+        if (hasAudio) {
+            args << QStringLiteral("-i") << opts.audioFilePath
+                 << QStringLiteral("-c:a") << QStringLiteral("aac")
+                 << QStringLiteral("-shortest");
+        }
+        args << QStringLiteral("-vf") << QStringLiteral("format=yuv420p");
+    }
+
+    args << QStringLiteral("-r") << QStringLiteral("24")
+         << QStringLiteral("-c:v") << QStringLiteral("libx264")
+         << QStringLiteral("-crf") << QStringLiteral("18")
+         << QStringLiteral("-movflags") << QStringLiteral("+faststart")
+         << outputMp4Path;
+
+    QProcess proc;
+    proc.start(ffmpeg, args);
+    if (!proc.waitForFinished(120000) || proc.exitCode() != 0 || !QFileInfo::exists(outputMp4Path)) {
+        if (errorOut) *errorOut = QStringLiteral("FFmpeg failed to encode Animatic MP4.");
+        return false;
+    }
     return true;
 }
 

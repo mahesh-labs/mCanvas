@@ -89,6 +89,14 @@ struct WebExportOptions {
     bool singleFileHtml {true}; // true = embed assets in single .html; false = folder with index.html + assets/
 };
 
+struct AnimaticExportOptions {
+    QSize resolution {1920, 1080};
+    double secondsPerPage {2.5};
+    bool crossfade {true};
+    bool includeCover {true};
+    QString audioFilePath;
+};
+
 bool exportToPdf(const MCanvasSketchbookDoc &doc,
                  const QString &outputPdfPath,
                  const PdfExportOptions &opts,
@@ -98,6 +106,11 @@ bool exportToWeb(const MCanvasSketchbookDoc &doc,
                  const QString &outputPath, // .html file if singleFileHtml, else folder path
                  const WebExportOptions &opts,
                  QString *errorOut = nullptr);
+
+bool exportToAnimatic(const MCanvasSketchbookDoc &doc,
+                      const QString &outputMp4Path,
+                      const AnimaticExportOptions &opts,
+                      QString *errorOut = nullptr);
 
 } // namespace MCanvasSketchbookExport
 
