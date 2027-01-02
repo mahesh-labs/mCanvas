@@ -20,6 +20,7 @@
 
 class KisMainWindow;
 class MCanvasGalleryWidget;
+class MCanvasNavigatorWidget;
 class MCanvasPopover;
 class MCanvasRadialMenu;
 class MCanvasReferenceWidget;
@@ -106,6 +107,9 @@ private Q_SLOTS:
     void onPaintOpPresetChanged(const KisPaintOpPresetSP preset);
     void swapPrimarySecondaryColors();
     void toggleReferenceWindow();
+    void toggleNavigatorWindow();
+    void openSymmetryGuidesPopover();
+    void openQuickAdjustmentsDialog();
     void toggleGrayscaleValueCheck();
     void openRadialMenuAtCursor();
     void executeRadialAction(const QString &actionId);
@@ -176,6 +180,8 @@ private:
     void updateTransparentSwatchIcon();
     void recordRecentColor(const QColor &color);
     QWidget *buildRecentColorsStrip();
+    QWidget *buildBrushFavoritesStrip();
+    void togglePinFavoriteBrush(const QString &presetName);
     void openColorsPopover();
     void removeValueCheckLayerIfPresent(bool rememberWasActive = false);
     void performQuickShapeSnap();
@@ -200,7 +206,11 @@ private:
     MCanvasSketchbookWidget *m_sketchbookWidget {nullptr};
     MCanvasPopover *m_popover {nullptr};
     MCanvasReferenceWidget *m_refWidget {nullptr};
+    MCanvasNavigatorWidget *m_navWidget {nullptr};
     MCanvasRadialMenu *m_radialMenu {nullptr};
+    QTimer *m_navRefreshTimer {nullptr};
+    QStringList m_favoriteBrushNames;
+    QList<QColor> m_refExtractedPalette;
 
     // Draggable / Snappable HUD Boxes (each with drag grip at the END!)
     QFrame *m_leftPill {nullptr};         // Unified Menu + Document/AutoSave HUD

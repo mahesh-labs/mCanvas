@@ -31,6 +31,8 @@ public:
 
     void addImageFile(const QString &path);
     bool hasImages() const { return !m_images.isEmpty(); }
+    QImage currentImage() const;
+    QList<QColor> extractDominantPalette(int count = 8) const;
 
 Q_SIGNALS:
     void colorSampled(const QColor &color);
@@ -82,6 +84,44 @@ private:
     QPointF m_lastLocalPos;
     QColor m_samplePreviewColor;
     bool m_showSampleLoupe {false};
+};
+
+/**
+ * Floating live zoomed-out Canvas Navigator / Thumbnail Window:
+ *  - Shows live composition preview while zoomed in painting details
+ *  - 1-tap independent Grayscale Value Check (B&W) & Horizontal Mirror Flip (⇄)
+ *  - Draggable & resizable frosted-glass floating card
+ */
+class MCanvasNavigatorWidget : public QFrame
+{
+    Q_OBJECT
+
+public:
+    explicit MCanvasNavigatorWidget(QWidget *parent = nullptr);
+    ~MCanvasNavigatorWidget() override = default;
+
+    void setPreviewImage(const QImage &img);
+
+Q_SIGNALS:
+    void closed();
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+
+private:
+    QToolButton *m_grayBtn {nullptr};
+    QToolButton *m_flipBtn {nullptr};
+    QImage m_sourceImg;
+    bool m_grayscale {false};
+    bool m_flipH {false};
+
+    enum DragMode { NavDragNone = 0, NavDragMove, NavDragResize };
+    DragMode m_dragMode {NavDragNone};
+    QPoint m_dragStartGlobal;
+    QRect m_dragStartGeom;
 };
 
 #endif // MCANVAS_REFERENCE_WIDGET_H

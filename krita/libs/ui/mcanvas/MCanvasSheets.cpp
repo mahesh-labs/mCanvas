@@ -313,6 +313,18 @@ QWidget *MCanvasActionsSheet::buildCanvasTab()
             Q_EMIT requestClosePopover();
             Q_EMIT requestOpenPageProperties();
         }));
+    layout->addWidget(createCustomRow(
+        tr("Quick Adjustments (Hue / Saturation / Blur)…"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestOpenQuickAdjustments();
+        }));
+    layout->addWidget(createCustomRow(
+        tr("Symmetry & Perspective Guides…"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestOpenSymmetryGuides();
+        }));
     layout->addWidget(createActionRow(tr("Resize Image…"), QStringLiteral("imagesize")));
     layout->addWidget(createActionRow(tr("Resize Canvas…"), QStringLiteral("canvassize")));
     layout->addWidget(createActionRow(tr("Trim to Image Size"), QStringLiteral("trim_to_image")));
@@ -359,6 +371,18 @@ QWidget *MCanvasActionsSheet::buildViewTab(bool edgeRailOnRight, int themeMode)
         [this]() {
             Q_EMIT requestClosePopover();
             Q_EMIT requestToggleReferenceWindow();
+        }));
+    layout->addWidget(createCustomRow(
+        tr("Floating Live Navigator (Value & Mirror)"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestToggleNavigatorWindow();
+        }));
+    layout->addWidget(createCustomRow(
+        tr("Symmetry & Perspective Guides…"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestOpenSymmetryGuides();
         }));
     layout->addWidget(createCustomRow(
         tr("Grayscale Value Check (Toggle)"),

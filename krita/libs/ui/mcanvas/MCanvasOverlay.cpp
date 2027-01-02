@@ -298,6 +298,29 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
         rp->setFGColor(kc);
     });
 
+    // Floating Live Zoomed-Out Canvas Navigator / Value & Mirror Check
+    m_navWidget = new MCanvasNavigatorWidget(m_mainWindow);
+    m_navWidget->hide();
+    m_navRefreshTimer = new QTimer(this);
+    m_navRefreshTimer->setInterval(480);
+    connect(m_navRefreshTimer, &QTimer::timeout, this, [this]() {
+        if (!m_navWidget || !m_navWidget->isVisible() || !m_mainWindow ||
+            !m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) {
+            return;
+        }
+        if (QApplication::mouseButtons() != Qt::NoButton) return;
+        KisImageSP img = m_mainWindow->activeView()->document()->image();
+        if (!img || !img->projection() || !img->isIdle()) return;
+        const QImage raw = img->projection()->convertToQImage(nullptr, img->bounds());
+        if (!raw.isNull()) {
+            m_navWidget->setPreviewImage(raw.scaled(360, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        }
+    });
+
+    // Load user-pinned favorite brushes
+    m_favoriteBrushNames = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"))
+                               .readEntry(QStringLiteral("FavoriteBrushes"), QStringList());
+
     // Customizable 8-Sector Radial QuickMenu (Q key)
     m_radialMenu = new MCanvasRadialMenu(m_mainWindow);
     m_radialMenu->hide();
@@ -605,6 +628,9 @@ void MCanvasOverlay::buildTopPills()
         });
         connect(sheet, &MCanvasActionsSheet::requestQuickExportSheet, this, &MCanvasOverlay::openQuickExportSheet);
         connect(sheet, &MCanvasActionsSheet::requestToggleReferenceWindow, this, &MCanvasOverlay::toggleReferenceWindow);
+        connect(sheet, &MCanvasActionsSheet::requestToggleNavigatorWindow, this, &MCanvasOverlay::toggleNavigatorWindow);
+        connect(sheet, &MCanvasActionsSheet::requestOpenSymmetryGuides, this, &MCanvasOverlay::openSymmetryGuidesPopover);
+        connect(sheet, &MCanvasActionsSheet::requestOpenQuickAdjustments, this, &MCanvasOverlay::openQuickAdjustmentsDialog);
         connect(sheet, &MCanvasActionsSheet::requestToggleGrayscaleCheck, this, &MCanvasOverlay::toggleGrayscaleValueCheck);
         connect(sheet, &MCanvasActionsSheet::requestOpenRadialMenu, this, &MCanvasOverlay::openRadialMenuAtCursor);
         connect(sheet, &MCanvasActionsSheet::requestApplyWorkspacePreset, this, &MCanvasOverlay::applyWorkspacePreset);
@@ -2736,20 +2762,16 @@ void MCanvasOverlay::recordRecentColor(const QColor &color)
 QWidget *MCanvasOverlay::buildRecentColorsStrip()
 {
     auto *wrap = new QWidget();
-    auto *lay = new QHBoxLayout(wrap);
-    lay->setContentsMargins(2, 2, 2, 4);
-    lay->setSpacing(6);
-
-    auto *lbl = new QLabel(tr("Recent"), wrap);
-    lbl->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 11px; font-weight: 600; background: transparent; border: none;"));
-    lay->addWidget(lbl);
+    auto *vbox = new QVBoxLayout(wrap);
+    vbox->setContentsMargins(2, 2, 2, 4);
+    vbox->setSpacing(6);
 
     const QString accentHex = MCanvasTheme::loadConfig().accentColor.name();
-    for (const QColor &c : m_recentColors) {
-        auto *sw = new QToolButton(wrap);
+    auto makeSwatchBtn = [&](const QColor &c, const QString &tip, QWidget *parent) {
+        auto *sw = new QToolButton(parent);
         sw->setFixedSize(22, 22);
         sw->setCursor(Qt::PointingHandCursor);
-        sw->setToolTip(c.name().toUpper());
+        sw->setToolTip(tip.isEmpty() ? c.name().toUpper() : tip);
         sw->setStyleSheet(QStringLiteral(
             "QToolButton { background-color: %1; border: 1.5px solid rgba(255,255,255,140); border-radius: 11px; }"
             "QToolButton:hover { border: 2px solid %2; }").arg(c.name(), accentHex));
@@ -2759,9 +2781,20 @@ QWidget *MCanvasOverlay::buildRecentColorsStrip()
             if (!rp) return;
             rp->setFGColor(KoColor(c, rp->fgColor().colorSpace()));
         });
-        lay->addWidget(sw);
+        return sw;
+    };
+
+    // Row 1: Recent Colors + Swap Primary/Secondary
+    auto *recentRow = new QHBoxLayout();
+    recentRow->setContentsMargins(0, 0, 0, 0);
+    recentRow->setSpacing(5);
+    auto *lbl = new QLabel(tr("Recent"), wrap);
+    lbl->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 11px; font-weight: 600; background: transparent; border: none;"));
+    recentRow->addWidget(lbl);
+    for (const QColor &c : m_recentColors) {
+        recentRow->addWidget(makeSwatchBtn(c, c.name().toUpper(), wrap));
     }
-    lay->addStretch(1);
+    recentRow->addStretch(1);
 
     auto *swapBtn = new QToolButton(wrap);
     swapBtn->setText(QStringLiteral("⇄"));
@@ -2772,9 +2805,389 @@ QWidget *MCanvasOverlay::buildRecentColorsStrip()
         "QToolButton { background: rgba(255,255,255,14); color: #F2F2F7; border: none; border-radius: 12px; font-size: 12px; font-weight: 700; }"
         "QToolButton:hover { background: %1; color: #FFFFFF; }").arg(accentHex));
     connect(swapBtn, &QToolButton::clicked, this, &MCanvasOverlay::swapPrimarySecondaryColors);
-    lay->addWidget(swapBtn);
+    recentRow->addWidget(swapBtn);
+    vbox->addLayout(recentRow);
+
+    // Row 2: Live Color Harmonies (Complementary, Analogous, Triadic, Split-Complementary)
+    QColor baseCol(QStringLiteral("#7C5CFF"));
+    if (m_mainWindow && m_mainWindow->viewManager() && m_mainWindow->viewManager()->canvasResourceProvider()) {
+        const QColor fg = m_mainWindow->viewManager()->canvasResourceProvider()->fgColor().toQColor();
+        if (fg.isValid()) baseCol = fg;
+    }
+    int h = 0, s = 0, v = 0;
+    baseCol.getHsv(&h, &s, &v);
+    if (h < 0) h = 0;
+    const int safeS = qMax(s, 45);
+    const int safeV = qMax(v, 55);
+    auto shiftHue = [&](int deg) -> QColor {
+        return QColor::fromHsv((h + deg + 360) % 360, safeS, safeV);
+    };
+
+    auto *harmRow = new QHBoxLayout();
+    harmRow->setContentsMargins(0, 0, 0, 0);
+    harmRow->setSpacing(5);
+    auto *hLbl = new QLabel(tr("Harmony"), wrap);
+    hLbl->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 11px; font-weight: 600; background: transparent; border: none;"));
+    harmRow->addWidget(hLbl);
+    const QList<QPair<QString, QColor>> harmonies = {
+        {tr("Complementary (+180°)"), shiftHue(180)},
+        {tr("Analogous (-30°)"),      shiftHue(-30)},
+        {tr("Analogous (+30°)"),      shiftHue(30)},
+        {tr("Triadic (+120°)"),       shiftHue(120)},
+        {tr("Triadic (+240°)"),       shiftHue(240)},
+        {tr("Split-Comp (+150°)"),    shiftHue(150)},
+        {tr("Split-Comp (+210°)"),    shiftHue(210)},
+    };
+    for (const auto &hp : harmonies) {
+        harmRow->addWidget(makeSwatchBtn(hp.second, QStringLiteral("%1 · %2").arg(hp.first, hp.second.name().toUpper()), wrap));
+    }
+    harmRow->addStretch(1);
+    vbox->addLayout(harmRow);
+
+    // Row 3: Extract 8-Color Palette from Reference Image
+    auto *refRow = new QHBoxLayout();
+    refRow->setContentsMargins(0, 0, 0, 0);
+    refRow->setSpacing(5);
+    auto *extractBtn = new QToolButton(wrap);
+    extractBtn->setText(tr("Ref Palette"));
+    extractBtn->setToolTip(tr("Extract an 8-color harmonious palette from your floating Reference Image"));
+    extractBtn->setCursor(Qt::PointingHandCursor);
+    extractBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: rgba(255,255,255,14); color: #F2F2F7; border: none; border-radius: 9px; "
+        "padding: 3px 8px; font-size: 10px; font-weight: 700; }"
+        "QToolButton:hover { background: %1; color: #FFFFFF; }").arg(accentHex));
+    connect(extractBtn, &QToolButton::clicked, this, [this]() {
+        if (!m_refWidget || !m_refWidget->hasImages()) {
+            toggleReferenceWindow();
+            MCanvasNotificationManager::instance()->notify(
+                tr("Load a Reference Image"),
+                tr("Drop or load an image in the Reference Window, then tap Ref Palette again."),
+                MCanvasNoticeKind::Info);
+            return;
+        }
+        m_refExtractedPalette = m_refWidget->extractDominantPalette(8);
+        if (!m_refExtractedPalette.isEmpty() && m_popover && m_popover->isVisible()) {
+            m_popover->setTopAccessoryWidget(buildRecentColorsStrip());
+        }
+    });
+    refRow->addWidget(extractBtn);
+
+    if (m_refExtractedPalette.isEmpty() && m_refWidget && m_refWidget->hasImages()) {
+        m_refExtractedPalette = m_refWidget->extractDominantPalette(8);
+    }
+    for (const QColor &rc : m_refExtractedPalette) {
+        refRow->addWidget(makeSwatchBtn(rc, tr("Ref · %1").arg(rc.name().toUpper()), wrap));
+    }
+    refRow->addStretch(1);
+    vbox->addLayout(refRow);
 
     return wrap;
+}
+
+void MCanvasOverlay::togglePinFavoriteBrush(const QString &presetName)
+{
+    if (presetName.isEmpty()) return;
+    if (m_favoriteBrushNames.contains(presetName)) {
+        m_favoriteBrushNames.removeAll(presetName);
+    } else {
+        m_favoriteBrushNames.prepend(presetName);
+        while (m_favoriteBrushNames.size() > 6) {
+            m_favoriteBrushNames.removeLast();
+        }
+    }
+    KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"))
+        .writeEntry(QStringLiteral("FavoriteBrushes"), m_favoriteBrushNames);
+
+    if (m_popover && m_popover->isVisible() &&
+        m_popover->activeKey().contains(QStringLiteral("PresetDocker"))) {
+        m_popover->setTopAccessoryWidget(buildBrushFavoritesStrip());
+    }
+}
+
+QWidget *MCanvasOverlay::buildBrushFavoritesStrip()
+{
+    auto *wrap = new QWidget();
+    auto *lay = new QHBoxLayout(wrap);
+    lay->setContentsMargins(2, 2, 2, 4);
+    lay->setSpacing(5);
+
+    const QString accentHex = MCanvasTheme::loadConfig().accentColor.name();
+    QString currentPresetName;
+    if (m_mainWindow && m_mainWindow->viewManager() && m_mainWindow->viewManager()->canvasResourceProvider()) {
+        if (KisPaintOpPresetSP cur = m_mainWindow->viewManager()->canvasResourceProvider()->currentPreset()) {
+            currentPresetName = cur->name();
+        }
+    }
+
+    const bool isPinned = !currentPresetName.isEmpty() && m_favoriteBrushNames.contains(currentPresetName);
+    auto *pinBtn = new QToolButton(wrap);
+    pinBtn->setText(isPinned ? tr("★ Pinned") : tr("☆ Pin"));
+    pinBtn->setToolTip(isPinned ? tr("Unpin current brush from Favorites") : tr("Pin current brush to Favorites bar"));
+    pinBtn->setCursor(Qt::PointingHandCursor);
+    pinBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { background: %1; color: #FFFFFF; border: none; border-radius: 10px; "
+        "padding: 4px 8px; font-size: 10px; font-weight: 700; }"
+        "QToolButton:hover { opacity: 0.9; }")
+        .arg(isPinned ? accentHex : QStringLiteral("rgba(255,255,255,18)")));
+    connect(pinBtn, &QToolButton::clicked, this, [this, currentPresetName]() {
+        togglePinFavoriteBrush(currentPresetName);
+    });
+    lay->addWidget(pinBtn);
+
+    auto *scroll = new QScrollArea(wrap);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setFixedHeight(30);
+    scroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+
+    auto *inner = new QWidget(scroll);
+    auto *iLay = new QHBoxLayout(inner);
+    iLay->setContentsMargins(0, 0, 0, 0);
+    iLay->setSpacing(4);
+
+    if (m_favoriteBrushNames.isEmpty()) {
+        auto *hint = new QLabel(tr("Pin your favorite brushes here for 1-tap switching"), inner);
+        hint->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 10px; background: transparent; border: none;"));
+        iLay->addWidget(hint);
+    } else {
+        for (const QString &name : m_favoriteBrushNames) {
+            auto *btn = new QToolButton(inner);
+            QString shortLbl = name;
+            if (shortLbl.length() > 13) shortLbl = shortLbl.left(11) + QStringLiteral("…");
+            btn->setText(shortLbl);
+            btn->setToolTip(tr("%1 (Right-click to unpin)").arg(name));
+            btn->setCursor(Qt::PointingHandCursor);
+            btn->setContextMenuPolicy(Qt::CustomContextMenu);
+            const bool active = (name == currentPresetName);
+            btn->setStyleSheet(QStringLiteral(
+                "QToolButton { background: %1; color: #FFFFFF; border: 1px solid %2; border-radius: 9px; "
+                "padding: 3px 7px; font-size: 10px; font-weight: 600; }"
+                "QToolButton:hover { background: rgba(255,255,255,30); }")
+                .arg(active ? accentHex : QStringLiteral("rgba(255,255,255,12)"),
+                     active ? accentHex : QStringLiteral("rgba(255,255,255,24)")));
+            connect(btn, &QToolButton::clicked, this, [this, name]() {
+                if (!m_mainWindow || !m_mainWindow->viewManager()) return;
+                if (KisPaintOpPresetSP preset = resolvePresetByName(name, false)) {
+                    m_mainWindow->viewManager()->canvasResourceProvider()->setPaintOpPreset(preset);
+                    if (m_popover && m_popover->isVisible()) {
+                        m_popover->setTopAccessoryWidget(buildBrushFavoritesStrip());
+                    }
+                }
+            });
+            connect(btn, &QToolButton::customContextMenuRequested, this, [this, name]() {
+                togglePinFavoriteBrush(name);
+            });
+            iLay->addWidget(btn);
+        }
+    }
+    iLay->addStretch(1);
+    scroll->setWidget(inner);
+    lay->addWidget(scroll, 1);
+
+    return wrap;
+}
+
+void MCanvasOverlay::toggleNavigatorWindow()
+{
+    if (!m_navWidget || !m_mainWindow) return;
+    if (m_navWidget->isVisible()) {
+        m_navWidget->hide();
+        if (m_navRefreshTimer) m_navRefreshTimer->stop();
+        return;
+    }
+    if (m_navWidget->pos().isNull()) {
+        const int x = qMax(16, m_mainWindow->width() - m_navWidget->width() - 80);
+        const int y = qMax(78, m_mainWindow->height() - m_navWidget->height() - 96);
+        m_navWidget->move(x, y);
+    }
+    if (m_mainWindow->activeView() && m_mainWindow->activeView()->document()) {
+        if (KisImageSP img = m_mainWindow->activeView()->document()->image()) {
+            if (img->projection()) {
+                const QImage raw = img->projection()->convertToQImage(nullptr, img->bounds());
+                if (!raw.isNull()) {
+                    m_navWidget->setPreviewImage(raw.scaled(360, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                }
+            }
+        }
+    }
+    m_navWidget->show();
+    m_navWidget->raise();
+    if (m_navRefreshTimer) m_navRefreshTimer->start();
+}
+
+void MCanvasOverlay::openSymmetryGuidesPopover()
+{
+    if (!m_popover) return;
+    auto *panel = new QWidget();
+    auto *lay = new QVBoxLayout(panel);
+    lay->setContentsMargins(6, 6, 6, 8);
+    lay->setSpacing(8);
+
+    auto *hint = new QLabel(tr("1-tap toggles for mirror symmetry, radial multibrush, perspective assistants, and tiling."), panel);
+    hint->setWordWrap(true);
+    hint->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 11px; background: transparent; border: none;"));
+    lay->addWidget(hint);
+
+    auto addToggleActionBtn = [&](const QString &label, const QString &actionName) {
+        QAction *act = findAction(actionName);
+        auto *btn = new QPushButton(label, panel);
+        btn->setObjectName(QStringLiteral("mcanvasRowBtn"));
+        if (act) {
+            btn->setCheckable(act->isCheckable());
+            btn->setChecked(act->isChecked());
+            connect(btn, &QPushButton::clicked, this, [act, btn]() {
+                act->trigger();
+                if (act->isCheckable()) btn->setChecked(act->isChecked());
+            });
+        } else {
+            btn->setEnabled(false);
+        }
+        lay->addWidget(btn);
+    };
+
+    addToggleActionBtn(tr("⇄  Mirror X (Horizontal Symmetry)"), QStringLiteral("hmirror_action"));
+    addToggleActionBtn(tr("⇅  Mirror Y (Vertical Symmetry)"), QStringLiteral("vmirror_action"));
+
+    auto *radialBtn = new QPushButton(tr("✳  Radial / Multibrush Symmetry Tool"), panel);
+    radialBtn->setObjectName(QStringLiteral("mcanvasRowBtn"));
+    connect(radialBtn, &QPushButton::clicked, this, [this]() {
+        KoToolManager::instance()->switchToolRequested(QStringLiteral("KritaShape/KisToolMultiBrush"));
+        closePopover();
+    });
+    lay->addWidget(radialBtn);
+
+    auto *perspBtn = new QPushButton(tr("📐  Perspective & Drawing Assistants Tool"), panel);
+    perspBtn->setObjectName(QStringLiteral("mcanvasRowBtn"));
+    connect(perspBtn, &QPushButton::clicked, this, [this]() {
+        KoToolManager::instance()->switchToolRequested(QStringLiteral("KisAssistantTool"));
+        closePopover();
+    });
+    lay->addWidget(perspBtn);
+
+    addToggleActionBtn(tr("👁  Show / Hide Painting Assistants"), QStringLiteral("view_toggle_painting_assistants"));
+    addToggleActionBtn(tr("▦  Show / Hide Canvas Grid"), QStringLiteral("view_grid"));
+    addToggleActionBtn(tr("∞  Wrap-Around Seamless Tile Mode"), QStringLiteral("wrap_around_mode"));
+    lay->addStretch(1);
+
+    m_popover->hostCustomWidget(panel, tr("Symmetry & Guides"), QStringLiteral("sheet:symmetry"));
+    m_popover->showAnchored(m_leftPill->geometry(), QSize(320, 360), popoverAlignForBox(HudBoxId::MenuBox));
+}
+
+void MCanvasOverlay::openQuickAdjustmentsDialog()
+{
+    closePopover();
+    if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) {
+        return;
+    }
+    KisDocument *doc = m_mainWindow->activeView()->document();
+    KisImageSP img = doc->image();
+    KisNodeSP activeNode = m_mainWindow->viewManager() ? m_mainWindow->viewManager()->activeNode() : KisNodeSP();
+    if (!img || !activeNode) return;
+
+    QDialog dlg(m_mainWindow);
+    dlg.setWindowTitle(tr("Quick Adjustments (HSL & Blur)"));
+    dlg.setMinimumWidth(420);
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->setContentsMargins(20, 16, 20, 18);
+    lay->setSpacing(12);
+
+    auto *info = new QLabel(tr("Apply instant Hue, Saturation, Lightness, or Gaussian Blur as a non-destructive filter layer above \"%1\".").arg(activeNode->name()), &dlg);
+    info->setWordWrap(true);
+    info->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 12px; background: transparent;"));
+    lay->addWidget(info);
+
+    auto makeSliderRow = [&](const QString &title, int minV, int maxV, int defV, const QString &suffix, QSlider **outSlider) {
+        auto *row = new QHBoxLayout();
+        auto *lbl = new QLabel(title, &dlg);
+        lbl->setFixedWidth(92);
+        auto *sl = new QSlider(Qt::Horizontal, &dlg);
+        sl->setRange(minV, maxV);
+        sl->setValue(defV);
+        auto *valLbl = new QLabel(QStringLiteral("%1%2").arg(defV).arg(suffix), &dlg);
+        valLbl->setFixedWidth(48);
+        valLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        connect(sl, &QSlider::valueChanged, valLbl, [valLbl, suffix](int v) {
+            valLbl->setText(QStringLiteral("%1%2").arg(v).arg(suffix));
+        });
+        row->addWidget(lbl);
+        row->addWidget(sl, 1);
+        row->addWidget(valLbl);
+        lay->addLayout(row);
+        *outSlider = sl;
+    };
+
+    QSlider *hueSl = nullptr;
+    QSlider *satSl = nullptr;
+    QSlider *ligSl = nullptr;
+    QSlider *blurSl = nullptr;
+    makeSliderRow(tr("Hue"),        -180, 180, 0, QStringLiteral("°"), &hueSl);
+    makeSliderRow(tr("Saturation"), -100, 100, 0, QStringLiteral("%"), &satSl);
+    makeSliderRow(tr("Lightness"),  -100, 100, 0, QStringLiteral("%"), &ligSl);
+    makeSliderRow(tr("Gauss Blur"),    0,  40, 0, QStringLiteral("px"), &blurSl);
+
+    auto *btnRow = new QHBoxLayout();
+    auto *resetBtn = new QPushButton(tr("Reset"), &dlg);
+    resetBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(resetBtn, &QPushButton::clicked, &dlg, [&]() {
+        hueSl->setValue(0);
+        satSl->setValue(0);
+        ligSl->setValue(0);
+        blurSl->setValue(0);
+    });
+    auto *cancelBtn = new QPushButton(tr("Cancel"), &dlg);
+    cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    auto *applyBtn = new QPushButton(tr("Apply Adjustment"), &dlg);
+    applyBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    applyBtn->setDefault(true);
+    connect(applyBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    btnRow->addWidget(resetBtn);
+    btnRow->addStretch(1);
+    btnRow->addWidget(cancelBtn);
+    btnRow->addWidget(applyBtn);
+    lay->addLayout(btnRow);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const int hVal = hueSl->value();
+    const int sVal = satSl->value();
+    const int lVal = ligSl->value();
+    const int bVal = blurSl->value();
+    int applied = 0;
+
+    if (hVal != 0 || sVal != 0 || lVal != 0) {
+        if (KisFilterSP f = KisFilterRegistry::instance()->value(QStringLiteral("hsvadjustment"))) {
+            KisFilterConfigurationSP cfg = f->defaultConfiguration(KisGlobalResourcesInterface::instance());
+            cfg->setProperty(QStringLiteral("h"), hVal);
+            cfg->setProperty(QStringLiteral("s"), sVal);
+            cfg->setProperty(QStringLiteral("v"), lVal);
+            cfg->setProperty(QStringLiteral("type"), 1); // HSL
+            KisAdjustmentLayerSP adj = new KisAdjustmentLayer(img, tr("HSL Adjustment"), cfg, img->globalSelection());
+            img->addNode(adj, activeNode->parent() ? activeNode->parent() : img->root(), activeNode);
+            ++applied;
+        }
+    }
+    if (bVal > 0) {
+        if (KisFilterSP f = KisFilterRegistry::instance()->value(QStringLiteral("gaussian blur"))) {
+            KisFilterConfigurationSP cfg = f->defaultConfiguration(KisGlobalResourcesInterface::instance());
+            cfg->setProperty(QStringLiteral("horizRadius"), double(bVal));
+            cfg->setProperty(QStringLiteral("vertRadius"), double(bVal));
+            cfg->setProperty(QStringLiteral("lockAspect"), true);
+            KisAdjustmentLayerSP adj = new KisAdjustmentLayer(img, tr("Gaussian Blur (%1px)").arg(bVal), cfg, img->globalSelection());
+            img->addNode(adj, activeNode->parent() ? activeNode->parent() : img->root(), activeNode);
+            ++applied;
+        }
+    }
+    if (applied > 0) {
+        img->refreshGraphAsync();
+        doc->setModified(true);
+        MCanvasNotificationManager::instance()->notify(
+            tr("Adjustments Added"),
+            tr("Added %1 non-destructive filter layer(s).").arg(applied),
+            MCanvasNoticeKind::Success);
+    }
 }
 
 void MCanvasOverlay::openColorsPopover()
@@ -2790,7 +3203,7 @@ void MCanvasOverlay::openColorsPopover()
     }
     m_popover->hostDocker(dock, tr("Colors"));
     m_popover->setTopAccessoryWidget(buildRecentColorsStrip());
-    m_popover->showAnchored(m_rightPill->geometry(), QSize(348, 466), popoverAlignForBox(HudBoxId::ToolsBox));
+    m_popover->showAnchored(m_rightPill->geometry(), QSize(364, 515), popoverAlignForBox(HudBoxId::ToolsBox));
     syncBrushAndUndoState();
 }
 
@@ -4862,6 +5275,9 @@ void MCanvasOverlay::togglePopoverDocker(const QStringList &candidateDockerIds,
         return;
     }
     m_popover->hostDocker(dock, title);
+    if (dock->objectName() == QStringLiteral("PresetDocker")) {
+        m_popover->setTopAccessoryWidget(buildBrushFavoritesStrip());
+    }
     m_popover->showAnchored(anchorWidget->geometry(), preferredSize, align);
     syncBrushAndUndoState();
 }

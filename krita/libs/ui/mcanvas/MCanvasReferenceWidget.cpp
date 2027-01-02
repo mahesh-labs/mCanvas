@@ -12,6 +12,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QImageReader>
 #include <QLabel>
 #include <QMimeData>
@@ -20,7 +21,9 @@
 #include <QPainterPath>
 #include <QToolButton>
 #include <QUrl>
+#include <QVBoxLayout>
 #include <QWheelEvent>
+#include <algorithm>
 
 namespace {
 constexpr int kHeaderH = 34;
@@ -394,6 +397,239 @@ void MCanvasReferenceWidget::dropEvent(QDropEvent *event)
         }
     }
     event->acceptProposedAction();
+}
+
+QImage MCanvasReferenceWidget::currentImage() const
+{
+    if (m_currentIndex < 0 || m_currentIndex >= m_images.size()) {
+        return QImage();
+    }
+    return m_images.at(m_currentIndex);
+}
+
+QList<QColor> MCanvasReferenceWidget::extractDominantPalette(int count) const
+{
+    QList<QColor> result;
+    const QImage src = currentImage();
+    if (src.isNull() || count <= 0) {
+        return result;
+    }
+
+    const QImage small = src.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                            .convertToFormat(QImage::Format_ARGB32);
+
+    struct Bucket {
+        quint64 sumR {0}, sumG {0}, sumB {0};
+        int hits {0};
+    };
+    QHash<int, Bucket> buckets;
+    for (int y = 0; y < small.height(); ++y) {
+        const QRgb *row = reinterpret_cast<const QRgb *>(small.constScanLine(y));
+        for (int x = 0; x < small.width(); ++x) {
+            const QRgb px = row[x];
+            if (qAlpha(px) < 128) continue;
+            const int r = qRed(px);
+            const int g = qGreen(px);
+            const int b = qBlue(px);
+            const int key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+            Bucket &bk = buckets[key];
+            bk.sumR += quint64(r);
+            bk.sumG += quint64(g);
+            bk.sumB += quint64(b);
+            bk.hits += 1;
+        }
+    }
+
+    QList<QPair<int, QColor>> ranked;
+    ranked.reserve(buckets.size());
+    for (auto it = buckets.constBegin(); it != buckets.constEnd(); ++it) {
+        const Bucket &bk = it.value();
+        if (bk.hits <= 0) continue;
+        QColor c(int(bk.sumR / quint64(bk.hits)),
+                 int(bk.sumG / quint64(bk.hits)),
+                 int(bk.sumB / quint64(bk.hits)));
+        const int score = bk.hits + (c.saturation() * bk.hits) / 420;
+        ranked.append(qMakePair(score, c));
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const QPair<int, QColor> &a, const QPair<int, QColor> &b) {
+        return a.first > b.first;
+    });
+
+    auto colorDistSq = [](const QColor &a, const QColor &b) -> int {
+        const int dr = a.red() - b.red();
+        const int dg = a.green() - b.green();
+        const int db = a.blue() - b.blue();
+        return dr * dr + dg * dg + db * db;
+    };
+
+    for (const auto &pair : ranked) {
+        bool tooClose = false;
+        for (const QColor &existing : result) {
+            if (colorDistSq(existing, pair.second) < 38 * 38) {
+                tooClose = true;
+                break;
+            }
+        }
+        if (!tooClose) {
+            result.append(pair.second);
+            if (result.size() >= count) break;
+        }
+    }
+    return result;
+}
+
+// ============================================================================
+// MCanvasNavigatorWidget (Floating Live Zoomed-Out Canvas Thumbnail / Value Check)
+// ============================================================================
+
+MCanvasNavigatorWidget::MCanvasNavigatorWidget(QWidget *parent)
+    : QFrame(parent)
+{
+    setObjectName(QStringLiteral("mcanvasHudPill"));
+    setMouseTracking(true);
+    setMinimumSize(180, 145);
+    resize(248, 206);
+
+    setStyleSheet(QStringLiteral(
+        "QFrame#mcanvasHudPill { background-color: rgba(20, 20, 27, 238); "
+        "border: 1px solid rgba(255,255,255,34); border-radius: 14px; }"));
+
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(6, 4, 6, 6);
+    root->setSpacing(0);
+
+    auto *hdr = new QWidget(this);
+    hdr->setFixedHeight(28);
+    hdr->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+    auto *hLay = new QHBoxLayout(hdr);
+    hLay->setContentsMargins(4, 0, 2, 0);
+    hLay->setSpacing(4);
+
+    auto *title = new QLabel(tr("Navigator"), hdr);
+    title->setStyleSheet(QStringLiteral("color: #D1D1D6; font-size: 11px; font-weight: 700; background: transparent; border: none;"));
+    hLay->addWidget(title, 1);
+
+    auto makeMiniBtn = [&](const QString &txt, const QString &tip, bool checkable) {
+        auto *b = new QToolButton(hdr);
+        b->setText(txt);
+        b->setToolTip(tip);
+        b->setCheckable(checkable);
+        b->setFixedSize(26, 22);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setStyleSheet(QStringLiteral(
+            "QToolButton { background: rgba(255,255,255,14); color: #F2F2F7; border: none; border-radius: 6px; font-size: 10px; font-weight: 700; }"
+            "QToolButton:hover { background: rgba(255,255,255,30); }"
+            "QToolButton:checked { background: %1; color: #FFFFFF; }")
+            .arg(MCanvasTheme::loadConfig().accentColor.name()));
+        return b;
+    };
+
+    m_grayBtn = makeMiniBtn(QStringLiteral("B&W"), tr("Grayscale Value Check on Navigator"), true);
+    connect(m_grayBtn, &QToolButton::toggled, this, [this](bool on) {
+        m_grayscale = on;
+        update();
+    });
+    hLay->addWidget(m_grayBtn);
+
+    m_flipBtn = makeMiniBtn(QStringLiteral("⇄"), tr("Mirror Navigator Horizontally"), true);
+    connect(m_flipBtn, &QToolButton::toggled, this, [this](bool on) {
+        m_flipH = on;
+        update();
+    });
+    hLay->addWidget(m_flipBtn);
+
+    auto *closeBtn = makeMiniBtn(QStringLiteral("✕"), tr("Close Navigator"), false);
+    connect(closeBtn, &QToolButton::clicked, this, [this]() {
+        hide();
+        Q_EMIT closed();
+    });
+    hLay->addWidget(closeBtn);
+
+    root->addWidget(hdr);
+    root->addStretch(1);
+    hide();
+}
+
+void MCanvasNavigatorWidget::setPreviewImage(const QImage &img)
+{
+    m_sourceImg = img;
+    update();
+}
+
+void MCanvasNavigatorWidget::paintEvent(QPaintEvent *event)
+{
+    QFrame::paintEvent(event);
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    const QRectF area(8.0, 34.0, qMax(10.0, width() - 16.0), qMax(10.0, height() - 42.0));
+    QPainterPath clip;
+    clip.addRoundedRect(area, 9.0, 9.0);
+    p.fillPath(clip, QColor("#121218"));
+
+    if (!m_sourceImg.isNull()) {
+        QImage disp = m_sourceImg;
+        if (m_flipH) {
+            disp = disp.mirrored(true, false);
+        }
+        if (m_grayscale) {
+            disp = disp.convertToFormat(QImage::Format_Grayscale8);
+        }
+        const QSizeF imgSz = disp.size();
+        const qreal scale = qMin(area.width() / qMax(1.0, imgSz.width()),
+                                 area.height() / qMax(1.0, imgSz.height()));
+        const QSizeF drawSz(imgSz.width() * scale, imgSz.height() * scale);
+        const QRectF drawR(area.center().x() - drawSz.width() * 0.5,
+                           area.center().y() - drawSz.height() * 0.5,
+                           drawSz.width(), drawSz.height());
+        p.save();
+        p.setClipPath(clip);
+        p.drawImage(drawR, disp);
+        p.restore();
+    } else {
+        p.setPen(QColor("#8E8E93"));
+        p.drawText(area, Qt::AlignCenter, tr("No Active Canvas"));
+    }
+
+    p.setPen(QPen(QColor(255, 255, 255, 64), 1.4));
+    p.drawLine(width() - 12, height() - 5, width() - 5, height() - 12);
+    p.drawLine(width() - 8, height() - 5, width() - 5, height() - 8);
+}
+
+void MCanvasNavigatorWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() != Qt::LeftButton) return;
+    const QPointF lp = MCanvasCompat::eventLocalPos(event);
+    m_dragStartGlobal = MCanvasCompat::eventGlobalPos(event);
+    m_dragStartGeom = geometry();
+    if (lp.x() >= width() - 18 && lp.y() >= height() - 18) {
+        m_dragMode = NavDragResize;
+    } else {
+        m_dragMode = NavDragMove;
+    }
+}
+
+void MCanvasNavigatorWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    const QPointF lp = MCanvasCompat::eventLocalPos(event);
+    if (m_dragMode == NavDragNone) {
+        setCursor((lp.x() >= width() - 18 && lp.y() >= height() - 18) ? Qt::SizeFDiagCursor : Qt::OpenHandCursor);
+        return;
+    }
+    const QPoint delta = MCanvasCompat::eventGlobalPos(event) - m_dragStartGlobal;
+    if (m_dragMode == NavDragMove && parentWidget()) {
+        move(qBound(6, m_dragStartGeom.x() + delta.x(), qMax(6, parentWidget()->width() - width() - 6)),
+             qBound(6, m_dragStartGeom.y() + delta.y(), qMax(6, parentWidget()->height() - height() - 6)));
+    } else if (m_dragMode == NavDragResize && parentWidget()) {
+        resize(qBound(minimumWidth(), m_dragStartGeom.width() + delta.x(), parentWidget()->width() - x() - 8),
+               qBound(minimumHeight(), m_dragStartGeom.height() + delta.y(), parentWidget()->height() - y() - 8));
+    }
+}
+
+void MCanvasNavigatorWidget::mouseReleaseEvent(QMouseEvent *)
+{
+    m_dragMode = NavDragNone;
 }
 
 #include "moc_MCanvasReferenceWidget.cpp"

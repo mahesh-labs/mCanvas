@@ -42,7 +42,10 @@ Q_SIGNALS:
     void requestSetThemeMode(int themeMode);
     void requestApplyWorkspacePreset(const QString &presetId);
     void requestToggleReferenceWindow();
+    void requestToggleNavigatorWindow();
     void requestToggleGrayscaleCheck();
+    void requestOpenSymmetryGuides();
+    void requestOpenQuickAdjustments();
     void requestOpenRadialMenu();
     void requestExportSocialTimelapse();
     void requestStartTimelapseRecording();
