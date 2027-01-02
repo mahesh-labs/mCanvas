@@ -4605,6 +4605,7 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
     QApplication::setOverrideCursor(Qt::WaitCursor);
     removeValueCheckLayerIfPresent(false);
     QImage flattened;
+    QString animGifRelPath;
     KisView *activeV = m_mainWindow->activeView();
     KisDocument *paintedDoc = activeV ? activeV->document() : nullptr;
 
@@ -4639,6 +4640,27 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
             for (KisNodeSP ch : hiddenAnimRefs) {
                 ch->setVisible(true);
             }
+
+            // If the user animated this page in the Timeline, render it as a live looping GIF for the Sketchbook!
+            if (!m_paintingBookKraAbsPath.isEmpty() && !m_paintingBookKraRelPath.isEmpty()) {
+                QString candGifAbs = m_paintingBookKraAbsPath;
+                QString candGifRel = m_paintingBookKraRelPath;
+                if (candGifAbs.endsWith(QStringLiteral(".kra"), Qt::CaseInsensitive)) {
+                    candGifAbs.chop(4);
+                    candGifAbs += QStringLiteral(".gif");
+                } else {
+                    candGifAbs += QStringLiteral(".gif");
+                }
+                if (candGifRel.endsWith(QStringLiteral(".kra"), Qt::CaseInsensitive)) {
+                    candGifRel.chop(4);
+                    candGifRel += QStringLiteral(".gif");
+                } else {
+                    candGifRel += QStringLiteral(".gif");
+                }
+                if (MCanvasSketchbookStore::renderKisImageAnimationToGif(img.data(), candGifAbs, QString(), 720, true)) {
+                    animGifRelPath = candGifRel;
+                }
+            }
         }
         paintedDoc->setModified(false);
     }
@@ -4660,11 +4682,17 @@ void MCanvasOverlay::returnToSketchbookFromStudio()
     // Bring 3D Sketchbook Studio back immediately before closing the painted subwindow cleanly on next tick
     if (m_sketchbookWidget && m_sketchbookWidget->hasOpenSketchbook()) {
         if (!flattened.isNull()) {
-            m_sketchbookWidget->applyPaintedPageImage(pgIdx, relPath, flattened);
+            m_sketchbookWidget->applyPaintedPageImage(pgIdx, relPath, flattened, animGifRelPath);
         }
         m_sketchbookWidget->setGeometry(m_mainWindow->rect());
         m_sketchbookWidget->show();
         m_sketchbookWidget->raise();
+        if (!animGifRelPath.isEmpty()) {
+            MCanvasNotificationManager::instance()->notify(
+                tr("Animated Page Saved"),
+                tr("Page %1 animation is now playing live as a looping GIF.").arg(pgIdx + 1),
+                MCanvasNoticeKind::Success);
+        }
     }
     syncChromeState();
     QApplication::restoreOverrideCursor();

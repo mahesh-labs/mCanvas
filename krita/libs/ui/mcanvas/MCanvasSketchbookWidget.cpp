@@ -244,14 +244,20 @@ public:
         m_flipAnim->setDuration(560);
         m_flipAnim->setEasingCurve(QEasingCurve::InOutCubic);
         connect(m_flipAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
-            m_flipProgress = v.toReal();
             if (m_curlMode) {
-                const qreal u = qBound(0.0, m_flipProgress, 1.0);
+                const qreal u = qBound(0.0, v.toReal(), 1.0);
                 // Smooth curved arc for the released paper corner
                 const QPointF lin = m_curlAnimStartPos + (m_curlAnimEndPos - m_curlAnimStartPos) * u;
                 const qreal arcBump = qSin(u * M_PI) * (m_curlCancelling ? 10.0 : 28.0);
                 const QPointF perp = m_doc && m_doc->isVerticalFlip() ? QPointF(arcBump, 0.0) : QPointF(0.0, -arcBump);
                 m_curlPointerPos = constrainCurlPoint(lin + perp);
+                // Keep m_flipProgress physically continuous with pointer position (no jump on release!)
+                const qreal span = qMax(1.0, QLineF(m_curlCorner, m_curlTargetRest).length());
+                const QPointF axis = (m_curlTargetRest - m_curlCorner) / span;
+                const QPointF d = m_curlPointerPos - m_curlCorner;
+                m_flipProgress = qBound(0.0, (d.x() * axis.x() + d.y() * axis.y()) / span, 1.0);
+            } else {
+                m_flipProgress = v.toReal();
             }
             update();
         });
@@ -1723,44 +1729,48 @@ private:
             flap << reflectPointAcrossLine(pt, mid, N);
         }
 
-        // Clip BOTH the peeled corner AND the lifted flap to the exact rounded page contour
-        // so zero sharp square corners ever poke outside rounded Moleskine corners!
+        // Use stacked QPainter clip paths (instead of QPainterPath::intersected) so reflected
+        // opposite-winding contours with collinear edges never trigger QPathClipper inversions!
         const QPainterPath roundedPage = pageContourPath(R, isSlotB, vert);
         const QTransform refTx = reflectionTransformAcrossLine(mid, N);
+        const QPainterPath reflectedPage = refTx.map(roundedPage);
+
         QPainterPath peeledPath;
         peeledPath.addPolygon(peeled);
         peeledPath.closeSubpath();
-        const QPainterPath clippedPeeled = peeledPath.intersected(roundedPage);
 
         QPainterPath flapPath;
         flapPath.addPolygon(flap);
         flapPath.closeSubpath();
-        const QPainterPath clippedFlap = flapPath.intersected(refTx.map(roundedPage));
-        if (clippedPeeled.isEmpty() || clippedFlap.isEmpty()) return;
 
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setClipPath(roundedPage);
 
         // 1. Subtle revealed paper underneath with soft inner crease shadow
+        p.save();
+        p.setClipPath(peeledPath, Qt::IntersectClip);
         p.setPen(Qt::NoPen);
-        p.setBrush(m_doc->paperColor.darker(108));
-        p.drawPath(clippedPeeled);
+        p.fillPath(peeledPath, m_doc->paperColor.darker(108));
 
         QLinearGradient underSh(mid, corner);
         underSh.setColorAt(0.0, QColor(14, 12, 10, 74));
         underSh.setColorAt(0.65, QColor(14, 12, 10, 16));
         underSh.setColorAt(1.0, QColor(14, 12, 10, 0));
-        p.setBrush(underSh);
-        p.drawPath(clippedPeeled);
+        p.fillPath(peeledPath, underSh);
+        p.restore();
 
         // 2. Smooth 4-step feathered shadow under the lifted dog-ear (no hard L-shaped box border!)
         constexpr int kHoverShadowSteps = 4;
         for (int s = kHoverShadowSteps; s >= 1; --s) {
             const qreal t = qreal(s) / qreal(kHoverShadowSteps);
             const int alpha = qMax(2, qRound((1.0 - t * 0.72) * 16.0));
-            p.setBrush(QColor(12, 10, 8, alpha));
-            p.drawPath(clippedFlap.translated(N * (t * 4.5)));
+            p.save();
+            p.translate(N * (t * 4.5));
+            p.setClipPath(flapPath, Qt::IntersectClip);
+            p.setClipPath(reflectedPage, Qt::IntersectClip);
+            p.fillPath(flapPath, QColor(12, 10, 8, alpha));
+            p.restore();
         }
 
         // 3. Lifted dog-ear reverse paper curl with warm lighting & delicate paper edge
@@ -1768,9 +1778,22 @@ private:
         flapGrad.setColorAt(0.0, m_doc->paperColor.darker(110));
         flapGrad.setColorAt(0.32, m_doc->paperColor.lighter(107));
         flapGrad.setColorAt(1.0, m_doc->paperColor.darker(103));
-        p.setBrush(flapGrad);
+        p.save();
+        p.setClipPath(flapPath, Qt::IntersectClip);
+        p.setClipPath(reflectedPage, Qt::IntersectClip);
+        p.fillPath(flapPath, flapGrad);
+        p.restore();
+
         p.setPen(QPen(QColor(0, 0, 0, 26), 0.75));
-        p.drawPath(clippedFlap);
+        p.setBrush(Qt::NoBrush);
+        p.save();
+        p.setClipPath(flapPath, Qt::IntersectClip);
+        p.drawPath(reflectedPage);
+        p.restore();
+        p.save();
+        p.setClipPath(reflectedPage, Qt::IntersectClip);
+        p.drawPath(flapPath);
+        p.restore();
         p.restore();
     }
 
@@ -1831,18 +1854,16 @@ private:
         const QPolygonF flatPoly   = clipPolygonHalfPlane(pagePoly, mid, N, true);
         const QPolygonF peeledPoly = clipPolygonHalfPlane(pagePoly, mid, N, false);
 
-        // 2. Paint still-flat remainder of the turning front page (respecting exact rounded outer corners)
+        // 2. Paint still-flat remainder of the turning front page (stacked raster clips — zero QPathClipper!)
         if (flatPoly.size() >= 3 && !m_flipFrontPix.isNull()) {
             QPainterPath flatClip;
             flatClip.addPolygon(flatPoly);
             flatClip.closeSubpath();
-            const QPainterPath roundedFlat = flatClip.intersected(roundedPage);
-            if (!roundedFlat.isEmpty()) {
-                p.save();
-                p.setClipPath(roundedFlat);
-                p.drawPixmap(R.topLeft(), m_flipFrontPix);
-                p.restore();
-            }
+            p.save();
+            p.setClipPath(roundedPage);
+            p.setClipPath(flatClip, Qt::IntersectClip);
+            p.drawPixmap(R.topLeft(), m_flipFrontPix);
+            p.restore();
         }
 
         // 3. Soft directional cast shadow on the revealed next page right next to the crease
@@ -1850,21 +1871,21 @@ private:
             QPainterPath peelClip;
             peelClip.addPolygon(peeledPoly);
             peelClip.closeSubpath();
-            const QPainterPath roundedPeeled = peelClip.intersected(roundedPage);
-            if (!roundedPeeled.isEmpty()) {
-                p.save();
-                p.setClipPath(roundedPeeled);
-                const qreal shReach = qBound(16.0, len * 0.28, 64.0);
-                QLinearGradient revealSh(mid, mid - N * shReach);
-                revealSh.setColorAt(0.0, QColor(12, 10, 8, 86));
-                revealSh.setColorAt(0.45, QColor(12, 10, 8, 28));
-                revealSh.setColorAt(1.0, QColor(12, 10, 8, 0));
-                p.fillPath(roundedPeeled, revealSh);
-                p.restore();
-            }
+            p.save();
+            p.setClipPath(roundedPage);
+            p.setClipPath(peelClip, Qt::IntersectClip);
+            const qreal shReach = qBound(16.0, len * 0.28, 64.0);
+            QLinearGradient revealSh(mid, mid - N * shReach);
+            revealSh.setColorAt(0.0, QColor(12, 10, 8, 86));
+            revealSh.setColorAt(0.45, QColor(12, 10, 8, 28));
+            revealSh.setColorAt(1.0, QColor(12, 10, 8, 0));
+            p.fillPath(peelClip, revealSh);
+            p.restore();
         }
 
-        // 4. Reflect peeled polygon across crease line & intersect with reflected rounded page contour!
+        // 4. Reflect peeled polygon across crease line & clip with reflected rounded page contour
+        //    using stacked QPainter::setClipPath(..., Qt::IntersectClip) — 100% immune to QPathClipper
+        //    collinear opposite-winding inversion glitches at vertical/horizontal fold angles!
         if (peeledPoly.size() < 3) return;
         QPolygonF flapPoly;
         flapPoly.reserve(peeledPoly.size());
@@ -1876,10 +1897,9 @@ private:
         flapPath.closeSubpath();
 
         const QTransform refTx = reflectionTransformAcrossLine(mid, N);
-        const QPainterPath roundedFlap = flapPath.intersected(refTx.map(roundedPage));
-        if (roundedFlap.isEmpty()) return;
+        const QPainterPath reflectedPage = refTx.map(roundedPage);
 
-        // 4a. Silky 6-step feathered drop shadow cast by the curled flap onto the open book (no hard grey ribbon!)
+        // 4a. Silky 6-step feathered drop shadow cast by the curled flap onto the open book
         {
             p.save();
             p.setRenderHint(QPainter::Antialiasing, true);
@@ -1893,20 +1913,25 @@ private:
             for (int s = kShadowSteps; s >= 1; --s) {
                 const qreal t = qreal(s) / qreal(kShadowSteps);
                 const int alpha = qMax(2, qRound(strength * (1.0 - t * 0.72) * 15.0));
-                p.setBrush(QColor(10, 8, 6, alpha));
-                p.drawPath(roundedFlap.translated(shadowVec * t));
+                p.save();
+                p.translate(shadowVec * t);
+                p.setClipPath(flapPath, Qt::IntersectClip);
+                p.setClipPath(reflectedPage, Qt::IntersectClip);
+                p.fillPath(flapPath, QColor(10, 8, 6, alpha));
+                p.restore();
             }
             p.restore();
         }
 
         // 4b. Paint the back face of the curled page with exact upright orientation & clean rounded corners!
         p.save();
-        p.setClipPath(roundedFlap);
+        p.setClipPath(flapPath);
+        p.setClipPath(reflectedPage, Qt::IntersectClip);
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         p.setRenderHint(QPainter::Antialiasing, true);
 
         // Solid paper base under the pixmap eliminates any sub-pixel transparent corner notches
-        p.fillPath(roundedFlap, m_doc->paperColor);
+        p.fillPath(flapPath, m_doc->paperColor);
 
         if (!isSingle && !m_flipBackPix.isNull()) {
             // Two reflections = pure rigid rotation + translation -> 100% upright artwork on back of curled leaf!
@@ -1919,7 +1944,7 @@ private:
             p.restore();
         } else {
             // Single-page pad reverse side: warm translucent paper back with faint bleed-through of front page
-            p.fillPath(roundedFlap, m_doc->paperColor.darker(104));
+            p.fillPath(flapPath, m_doc->paperColor.darker(104));
             if (!m_flipFrontPix.isNull()) {
                 const QTransform srcToR(1.0, 0.0, 0.0, 1.0, R.left(), R.top());
                 p.save();
@@ -1937,15 +1962,22 @@ private:
         curlGrad.setColorAt(0.15, QColor(255, 253, 246, 48));
         curlGrad.setColorAt(0.42, QColor(255, 252, 244, 12));
         curlGrad.setColorAt(1.00, QColor(14, 12, 10, 14));
-        p.fillPath(roundedFlap, curlGrad);
+        p.fillPath(flapPath, curlGrad);
         p.restore();
 
-        // 4d. Delicate tactile paper rim hairline along the curled flap
+        // 4d. Delicate tactile paper rim hairline along the curled flap (no QPathClipper!)
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setPen(QPen(QColor(0, 0, 0, 26), 0.75));
         p.setBrush(Qt::NoBrush);
-        p.drawPath(roundedFlap);
+        p.save();
+        p.setClipPath(flapPath);
+        p.drawPath(reflectedPage);
+        p.restore();
+        p.save();
+        p.setClipPath(reflectedPage);
+        p.drawPath(flapPath);
+        p.restore();
         p.restore();
     }
 
@@ -3301,6 +3333,46 @@ void MCanvasSketchbookWidget::openSketchbook(const MCanvasSketchbookDoc &doc)
     m_dirty = false;
     m_previewMode = false;
     if (m_previewBtn) m_previewBtn->setChecked(false);
+
+    // Auto-upgrade any painted page whose .kra contains animation keyframes into a live looping GIF
+    bool upgradedAnim = false;
+    for (int pi = 0; pi < m_doc.pages.size(); ++pi) {
+        MCanvasSketchbookPage &pg = m_doc.pages[pi];
+        if (pg.paintedKraRelPath.isEmpty()) continue;
+        const QString kraAbs = m_doc.assetAbsolutePath(pg.paintedKraRelPath);
+        if (kraAbs.isEmpty() || !QFileInfo::exists(kraAbs)) continue;
+
+        const QString paintedId = QStringLiteral("painted_%1").arg(pg.id);
+        int paintedItemIdx = -1;
+        for (int ii = 0; ii < pg.items.size(); ++ii) {
+            if (pg.items[ii].id == paintedId) {
+                paintedItemIdx = ii;
+                break;
+            }
+        }
+        if (paintedItemIdx >= 0 && pg.items[paintedItemIdx].kind == MCanvasBookMediaKind::Image &&
+            MCanvasSketchbookStore::isAnimatedArtworkFile(kraAbs)) {
+            const QString gifRel = QStringLiteral("assets/painted_page_%1.gif").arg(pg.id);
+            const QString gifAbs = m_doc.assetAbsolutePath(gifRel);
+            const QString posterRel = pg.items[paintedItemIdx].assetRelPath;
+            QApplication::setOverrideCursor(Qt::WaitCursor);
+            const bool renderedGif = MCanvasSketchbookStore::renderKraFileAnimationToGif(
+                kraAbs, gifAbs, QString(), 720, true);
+            QApplication::restoreOverrideCursor();
+            if (renderedGif) {
+                pg.items[paintedItemIdx].kind = MCanvasBookMediaKind::Gif;
+                pg.items[paintedItemIdx].assetRelPath = gifRel;
+                if (!posterRel.isEmpty()) {
+                    pg.items[paintedItemIdx].posterRelPath = posterRel;
+                }
+                upgradedAnim = true;
+            }
+        }
+    }
+    if (upgradedAnim) {
+        MCanvasSketchbookStore::saveSketchbook(m_doc);
+    }
+
     m_centerStack->setCurrentIndex(0);
     m_stage->setPreviewMode(false);
     m_stage->reloadDocument(true);
@@ -4093,7 +4165,10 @@ void MCanvasSketchbookWidget::onPaintActivePage()
     Q_EMIT requestPaintPageInStudio(m_doc, pgIdx);
 }
 
-void MCanvasSketchbookWidget::applyPaintedPageImage(int pageIndex, const QString &kraRelPath, const QImage &rendered)
+void MCanvasSketchbookWidget::applyPaintedPageImage(int pageIndex,
+                                                    const QString &kraRelPath,
+                                                    const QImage &rendered,
+                                                    const QString &animGifRelPath)
 {
     if (pageIndex < 0 || pageIndex >= m_doc.pages.size() || rendered.isNull()) return;
     MCanvasSketchbookPage &pg = m_doc.pages[pageIndex];
@@ -4106,9 +4181,15 @@ void MCanvasSketchbookWidget::applyPaintedPageImage(int pageIndex, const QString
     rendered.save(pngAbs, "PNG");
 
     const QString paintedId = QStringLiteral("painted_%1").arg(pg.id);
+    const bool hasLiveGif = !animGifRelPath.isEmpty() &&
+                            QFileInfo::exists(m_doc.assetAbsolutePath(animGifRelPath)) &&
+                            QFileInfo(m_doc.assetAbsolutePath(animGifRelPath)).size() > 0;
+    if (!hasLiveGif) {
+        QFile::remove(m_doc.assetAbsolutePath(QStringLiteral("assets/painted_page_%1.gif").arg(pg.id)));
+    }
 
     // Static images & text notes are now live editable layers inside painted_page_<id>.kra
-    // and composited cleanly into rendered PNG (preventing double-rendering), while live
+    // and composited cleanly into rendered PNG/GIF (preventing double-rendering), while live
     // animated GIFs & Videos remain active overlays on top of the painted artwork!
     QList<MCanvasSketchbookItem> keptAnimated;
     for (const MCanvasSketchbookItem &it : pg.items) {
@@ -4122,8 +4203,14 @@ void MCanvasSketchbookWidget::applyPaintedPageImage(int pageIndex, const QString
 
     MCanvasSketchbookItem compositeItem;
     compositeItem.id = paintedId;
-    compositeItem.kind = MCanvasBookMediaKind::Image;
-    compositeItem.assetRelPath = pngRel;
+    if (hasLiveGif) {
+        compositeItem.kind = MCanvasBookMediaKind::Gif;
+        compositeItem.assetRelPath = animGifRelPath;
+        compositeItem.posterRelPath = pngRel;
+    } else {
+        compositeItem.kind = MCanvasBookMediaKind::Image;
+        compositeItem.assetRelPath = pngRel;
+    }
     compositeItem.originalName = tr("Painted Page %1").arg(pageIndex + 1);
     compositeItem.x = 0.0;
     compositeItem.y = 0.0;

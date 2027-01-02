@@ -47,8 +47,12 @@ public:
     /**
      * Called by MCanvasOverlay after the user finishes painting a sketchbook page
      * in the full drawing studio and taps "← Return to Sketchbook".
+     * If animGifRelPath is non-empty, the page plays live as a looping GIF!
      */
-    void applyPaintedPageImage(int pageIndex, const QString &kraRelPath, const QImage &rendered);
+    void applyPaintedPageImage(int pageIndex,
+                               const QString &kraRelPath,
+                               const QImage &rendered,
+                               const QString &animGifRelPath = QString());
 
 Q_SIGNALS:
     void closedAndSaved();

@@ -9,7 +9,10 @@
 #include <QDateTime>
 #include <QImage>
 #include <QList>
+#include <QSize>
 #include <QString>
+
+class KisImage;
 
 enum class MCanvasBookLayoutMode {
     TwoPageSpread = 0,
@@ -176,6 +179,23 @@ QImage loadArtworkOrImageFile(const QString &filePath);
 
 // Fast check whether a file is animated (.gif, video, or .kra/.krz containing animation keyframes)
 bool isAnimatedArtworkFile(const QString &filePath);
+
+// Renders an animated KisImage (with >= 2 keyframes) into a live looping GIF (+ optional poster PNG).
+// Returns true iff animation frames were found and the GIF was written successfully.
+bool renderKisImageAnimationToGif(KisImage *img,
+                                  const QString &gifAbsPath,
+                                  const QString &posterAbsPath = QString(),
+                                  int maxDimPx = 720,
+                                  bool hideAnimRefLayers = false,
+                                  QSize *outSourceSize = nullptr);
+
+// Convenience overload that opens a .kra/.krz file headless and renders its animation to a looping GIF.
+bool renderKraFileAnimationToGif(const QString &kraFilePath,
+                                 const QString &gifAbsPath,
+                                 const QString &posterAbsPath = QString(),
+                                 int maxDimPx = 720,
+                                 bool hideAnimRefLayers = false,
+                                 QSize *outSourceSize = nullptr);
 
 // Generates a crisp transparent PNG studio sticker/stamp (0=StickyNote, 1=WashiTape, 2=DateStamp,
 // 3=PaletteCard, 4=InkArrow, 5=SpeechBubble, 6=PaperClip) inside doc.bundleDir/assets/
