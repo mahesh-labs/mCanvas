@@ -110,9 +110,9 @@ QIcon KisRecentFileIconCache::getOrQueueFileIcon(const QUrl &url)
         };
         QFuture<IconFetchResult> future = QtConcurrent::run(&m_iconFetchThreadPool, getFileIcon, param);
         auto *watcher = new QFutureWatcher<IconFetchResult>(this);
-        watcher->setFuture(future);
         connect(watcher, SIGNAL(finished()), SLOT(iconFetched()));
         connect(watcher, SIGNAL(canceled()), SLOT(futureCanceled()));
+        watcher->setFuture(future);
         const CacheItem cacheItem = { url, future, QIcon() };
         m_iconCacheMap.insert(url, cacheItem);
         return QIcon();
@@ -156,6 +156,9 @@ void KisRecentFileIconCache::iconFetched()
     }
     QFuture<IconFetchResult> future = watcher->future();
     watcher->deleteLater();
+    if (future.isCanceled() || future.resultCount() == 0) {
+        return;
+    }
     IconFetchResult result = future.result();
     auto findItem = m_iconCacheMap.find(result.m_documentUrl);
     if (findItem == m_iconCacheMap.end()) {
