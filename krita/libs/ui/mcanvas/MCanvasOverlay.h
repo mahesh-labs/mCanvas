@@ -225,8 +225,8 @@ private:
     QStringList m_pinnedDockerIds;
     QMap<QString, QToolButton *> m_pinnedDockerButtons;
 
-    // Separate Eraser + Transparent Color state (Clip Studio mode; default OFF = Krita default)
-    bool m_separateEraserEnabled {false};
+    // Separate Eraser + Transparent Color state (Clip Studio mode; default ON)
+    bool m_separateEraserEnabled {true};
     bool m_usingSeparateEraser {false};
     bool m_brushTransparentColor {false};
     bool m_switchingBrushEraser {false};

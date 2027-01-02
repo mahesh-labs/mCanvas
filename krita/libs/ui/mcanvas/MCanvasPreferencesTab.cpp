@@ -182,11 +182,11 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
     cbgLayout->setSpacing(8);
 
     const QList<QPair<QColor, QString>> bgSwatches = {
-        {QColor(128, 128, 128), tr("Default Grey (#808080)")},
-        {QColor(QStringLiteral("#52525B")), tr("Mid Graphite (#52525B)")},
-        {QColor(QStringLiteral("#27272A")), tr("Dark Studio (#27272A)")},
-        {QColor(QStringLiteral("#16161C")), tr("Obsidian (#16161C)")},
+        {QColor(QStringLiteral("#16161C")), tr("Obsidian Default (#16161C)")},
         {QColor(QStringLiteral("#000000")), tr("Pure Black (#000000)")},
+        {QColor(QStringLiteral("#27272A")), tr("Dark Studio (#27272A)")},
+        {QColor(QStringLiteral("#52525B")), tr("Mid Graphite (#52525B)")},
+        {QColor(128, 128, 128), tr("Neutral Grey (#808080)")},
         {QColor(QStringLiteral("#D6D3CD")), tr("Warm Light (#D6D3CD)")},
     };
     for (const auto &entry : bgSwatches) {
@@ -220,7 +220,7 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
 
     m_resetCanvasBgBtn = new QPushButton(tr("Reset Default"), cbgWrap);
     m_resetCanvasBgBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
-    m_resetCanvasBgBtn->setToolTip(tr("Reset canvas background back to default neutral grey (#808080)"));
+    m_resetCanvasBgBtn->setToolTip(tr("Reset canvas background back to default Obsidian (#16161C)"));
     connect(m_resetCanvasBgBtn, &QPushButton::clicked, this, [this]() {
         m_canvasBgColor = KisConfig(true).canvasBorderColor(true);
         m_canvasBgDirty = true;
@@ -320,7 +320,7 @@ MCanvasPreferencesTab::MCanvasPreferencesTab(QWidget *parent)
     auto *sepEraserHint = new QLabel(
         tr("Gives Eraser (E) its own independent brush selector, size, and opacity, and adds a checkered transparent "
            "color swatch below the Color Picker (C) so your Paint Brush can also erase seamlessly. "
-           "Leave unchecked for Krita's default shared-eraser behavior."),
+           "Uncheck to use Krita's classic shared-eraser mode."),
         brushCard);
     sepEraserHint->setWordWrap(true);
     sepEraserHint->setStyleSheet(QStringLiteral("color: #8E8E93; font-size: 11px; background: transparent; border: none;"));

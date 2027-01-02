@@ -25,7 +25,7 @@ struct StyleConfig {
     int hudOpacityPercent {92};  // 55..100 %
     int hudButtonSize {36};      // 30..46 px
     bool showSnapGuides {true};
-    bool separateEraserMode {false}; // Default false = Krita shared eraser mode; true = Clip Studio separate eraser + transparent color swatch
+    bool separateEraserMode {true}; // Default true = Clip Studio separate eraser + transparent color swatch; false = Krita shared eraser mode
 };
 
 class Notifier : public QObject

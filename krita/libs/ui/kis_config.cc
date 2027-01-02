@@ -1296,7 +1296,7 @@ void KisConfig::setScrollingCheckers(bool sc) const
 
 QColor KisConfig::canvasBorderColor(bool defaultValue) const
 {
-    QColor color(QColor(128,128,128));
+    QColor color(22, 22, 28); // mCanvas Obsidian Default (#16161C)
     return (defaultValue ? color : m_cfg.readEntry("canvasBorderColor", color));
 }
 

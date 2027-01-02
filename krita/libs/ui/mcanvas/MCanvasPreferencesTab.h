@@ -46,7 +46,7 @@ private:
     MCanvasTheme::StyleConfig currentStyleConfig() const;
 
     QColor m_accentColor {QColor(QStringLiteral("#3B82F6"))};
-    QColor m_canvasBgColor {QColor(128, 128, 128)};
+    QColor m_canvasBgColor {QColor(QStringLiteral("#16161C"))};
     bool m_canvasBgDirty {false};
     bool m_loading {false};
 

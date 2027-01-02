@@ -53,7 +53,7 @@ StyleConfig defaultConfig()
     cfg.hudButtonSize = 36;
 #endif
     cfg.showSnapGuides = true;
-    cfg.separateEraserMode = false;
+    cfg.separateEraserMode = true;
     return cfg;
 }
 
