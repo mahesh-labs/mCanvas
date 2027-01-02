@@ -15,10 +15,12 @@
 #include "kis_config.h"
 #include "kis_icon_utils.h"
 #include "utils/KisRecentDocumentsModelWrapper.h"
+#include "utils/KisRecentFileIconCache.h"
 
 #include <KoColor.h>
 #include <KoColorSpaceRegistry.h>
 
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -38,6 +40,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QSet>
 #include <QStandardItem>
 #include <QStandardItemModel>
 #include <QStandardPaths>
@@ -46,6 +49,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWindow>
+
+#include <algorithm>
 
 namespace {
 
@@ -408,6 +413,8 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
             this, &MCanvasGalleryWidget::rebuildUnifiedModel);
     connect(&recentWrapper->model(), &QAbstractItemModel::rowsRemoved,
             this, &MCanvasGalleryWidget::rebuildUnifiedModel);
+    connect(&recentWrapper->model(), &QAbstractItemModel::dataChanged,
+            this, &MCanvasGalleryWidget::onRecentModelDataChanged);
 
     m_emptyLabel = new QLabel(
         tr("No sketchbooks or artworks yet.\nPress + New Sketchbook, + New Canvas, tap a preset above, or drop an image file here."),
@@ -449,6 +456,29 @@ void MCanvasGalleryWidget::setFilterMode(int mode)
     rebuildUnifiedModel();
 }
 
+void MCanvasGalleryWidget::onRecentModelDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight)
+{
+    if (!m_unifiedModel || !topLeft.isValid() || !bottomRight.isValid()) {
+        return;
+    }
+    auto &recentModel = KisRecentDocumentsModelWrapper::instance()->model();
+    for (int r = topLeft.row(); r <= bottomRight.row(); ++r) {
+        const QModelIndex srcIdx = recentModel.index(r, 0);
+        if (!srcIdx.isValid()) continue;
+        const QString path = srcIdx.data(Qt::ToolTipRole).toString();
+        const QIcon icon = qvariant_cast<QIcon>(srcIdx.data(Qt::DecorationRole));
+        if (path.isEmpty() || icon.isNull()) continue;
+        for (int i = 0; i < m_unifiedModel->rowCount(); ++i) {
+            QStandardItem *item = m_unifiedModel->item(i);
+            if (item && !item->data(RoleIsSketchbook).toBool() &&
+                item->data(RoleFilePath).toString() == path) {
+                item->setIcon(icon);
+                break;
+            }
+        }
+    }
+}
+
 void MCanvasGalleryWidget::rebuildUnifiedModel()
 {
     m_unifiedModel->clear();
@@ -466,20 +496,122 @@ void MCanvasGalleryWidget::rebuildUnifiedModel()
         }
     }
 
-    // 2. Add Recent Artworks right alongside Sketchbooks
+    // 2. Add Recent Artworks + Artworks saved in mCanvas folders right alongside Sketchbooks
     if (m_filterMode == 0 || m_filterMode == 2) {
+        QSet<QString> seenPaths;
+        auto canonicalKey = [](const QString &p) -> QString {
+            const QFileInfo fi(p);
+            const QString canon = fi.canonicalFilePath();
+            return canon.isEmpty() ? fi.absoluteFilePath() : canon;
+        };
+        auto isInternalSketchbookAsset = [](const QString &p) -> bool {
+            return p.contains(QStringLiteral(".mcb/")) || p.contains(QStringLiteral(".mcb\\"));
+        };
+        auto thumbnailForFile = [this](const QString &absPath, const QFileInfo &fi) -> QIcon {
+            const QString cacheKey = absPath + QLatin1Char('|') + QString::number(fi.lastModified().toMSecsSinceEpoch());
+            auto it = m_artworkThumbCache.constFind(cacheKey);
+            if (it != m_artworkThumbCache.constEnd()) {
+                return it.value();
+            }
+            QIcon ic;
+            const QImage img = MCanvasSketchbookStore::loadArtworkOrImageFile(absPath);
+            if (!img.isNull()) {
+                const QPixmap pm = QPixmap::fromImage(
+                    img.scaled(360, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                ic = QIcon(pm);
+            } else {
+                ic = KisRecentFileIconCache::instance()->getOrQueueFileIcon(QUrl::fromLocalFile(absPath));
+                if (ic.isNull()) {
+                    ic = KisIconUtils::loadIcon(QStringLiteral("image-x-generic"));
+                }
+            }
+            m_artworkThumbCache.insert(cacheKey, ic);
+            return ic;
+        };
+
         auto &recentModel = KisRecentDocumentsModelWrapper::instance()->model();
         const int rows = recentModel.rowCount();
         for (int r = 0; r < rows; ++r) {
             const QModelIndex srcIdx = recentModel.index(r, 0);
             const QString title = srcIdx.data(Qt::DisplayRole).toString();
             const QString path = srcIdx.data(Qt::ToolTipRole).toString();
-            const QIcon icon = qvariant_cast<QIcon>(srcIdx.data(Qt::DecorationRole));
-            auto *item = new QStandardItem(icon, title);
+            if (path.isEmpty() || isInternalSketchbookAsset(path)) {
+                continue;
+            }
+            const QFileInfo fi(path);
+            if (!fi.exists() || !fi.isFile()) {
+                continue;
+            }
+            const QString key = canonicalKey(path);
+            if (seenPaths.contains(key)) {
+                continue;
+            }
+            seenPaths.insert(key);
+
+            QIcon icon = qvariant_cast<QIcon>(srcIdx.data(Qt::DecorationRole));
+            // Trigger fresh thumbnail if Krita's lazy cache returned empty/placeholder
+            if (icon.isNull()) {
+                icon = thumbnailForFile(fi.absoluteFilePath(), fi);
+            }
+            auto *item = new QStandardItem(icon, title.isEmpty() ? fi.fileName() : title);
             item->setData(false, RoleIsSketchbook);
             item->setData(path, RoleFilePath);
             item->setData(-1, RoleBookIndex);
             item->setToolTip(path);
+            m_unifiedModel->appendRow(item);
+        }
+
+        // Also scan mCanvas artwork folders (custom sync folder + default mCanvas folder)
+        // so saved/auto-saved artworks always appear even if not yet in Krita's recents list
+        QStringList artworkDirs;
+        const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
+        if (!customSync.isEmpty()) {
+            artworkDirs.append(QDir(customSync).filePath(QStringLiteral("Artworks")));
+        }
+#ifdef Q_OS_ANDROID
+        QString defaultBase = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (defaultBase.isEmpty()) defaultBase = QDir::homePath();
+        artworkDirs.append(defaultBase + QStringLiteral("/artworks"));
+#else
+        QString defaultBase = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+        if (defaultBase.isEmpty()) defaultBase = QDir::homePath();
+        artworkDirs.append(defaultBase + QStringLiteral("/mCanvas"));
+#endif
+
+        static const QStringList kArtFilters = {
+            QStringLiteral("*.kra"), QStringLiteral("*.krz"), QStringLiteral("*.ora"),
+            QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"),
+            QStringLiteral("*.webp"), QStringLiteral("*.psd"), QStringLiteral("*.tif"),
+            QStringLiteral("*.tiff")
+        };
+
+        QFileInfoList extraFiles;
+        for (const QString &dirPath : artworkDirs) {
+            QDir d(dirPath);
+            if (!d.exists()) continue;
+            const QFileInfoList entries = d.entryInfoList(kArtFilters, QDir::Files | QDir::Readable, QDir::Time);
+            for (const QFileInfo &fi : entries) {
+                const QString abs = fi.absoluteFilePath();
+                if (isInternalSketchbookAsset(abs)) continue;
+                const QString key = canonicalKey(abs);
+                if (seenPaths.contains(key)) continue;
+                seenPaths.insert(key);
+                extraFiles.append(fi);
+            }
+        }
+
+        std::sort(extraFiles.begin(), extraFiles.end(), [](const QFileInfo &a, const QFileInfo &b) {
+            return a.lastModified() > b.lastModified();
+        });
+
+        for (const QFileInfo &fi : extraFiles) {
+            const QString abs = fi.absoluteFilePath();
+            const QIcon icon = thumbnailForFile(abs, fi);
+            auto *item = new QStandardItem(icon, fi.fileName());
+            item->setData(false, RoleIsSketchbook);
+            item->setData(abs, RoleFilePath);
+            item->setData(-1, RoleBookIndex);
+            item->setToolTip(abs);
             m_unifiedModel->appendRow(item);
         }
     }

@@ -27,6 +27,7 @@
 #include "KisResourceServerProvider.h"
 #include "KisView.h"
 #include "KisViewManager.h"
+#include "utils/KisRecentFileIconCache.h"
 #include "canvas/kis_canvas2.h"
 #include "canvas/kis_coordinates_converter.h"
 #include "filter/kis_filter.h"
@@ -436,11 +437,40 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
     m_autoSaveTimer = new QTimer(this);
     m_autoSaveTimer->setInterval(m_autoSaveIntervalSec * 1000);
     connect(m_autoSaveTimer, &QTimer::timeout, this, [this]() {
-        performAutoSave(false);
+        performAutoSave(false, false);
     });
     if (m_autoSaveEnabled) {
         m_autoSaveTimer->start();
     }
+
+    // Keep Document Pill, Recent Files, and Landing Page synced whenever Krita saves via Ctrl+S / Save As
+    connect(m_mainWindow, &KisMainWindow::documentSaved, this, [this]() {
+        if (m_mainWindow && m_mainWindow->activeView() && m_mainWindow->activeView()->document()) {
+            KisDocument *doc = m_mainWindow->activeView()->document();
+            if (!doc->path().isEmpty()) {
+                const QUrl url = QUrl::fromLocalFile(doc->path());
+                KisPart::instance()->addRecentURLToAllMainWindows(url);
+                KisRecentFileIconCache::instance()->reloadFileIcon(url);
+            }
+        }
+        m_lastAutoSaveText = tr("Saved at %1").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+        updateDocumentPill();
+        if (m_galleryWidget) {
+            m_galleryWidget->refreshLibrary();
+        }
+        QTimer::singleShot(500, this, [this]() {
+            updateDocumentPill();
+            if (m_mainWindow && m_mainWindow->activeView() && m_mainWindow->activeView()->document()) {
+                const QString p = m_mainWindow->activeView()->document()->path();
+                if (!p.isEmpty()) {
+                    KisRecentFileIconCache::instance()->reloadFileIcon(QUrl::fromLocalFile(p));
+                }
+            }
+            if (m_galleryWidget) {
+                m_galleryWidget->refreshLibrary();
+            }
+        });
+    });
 
     if (m_minimalMode) {
         applyPerformanceDefaultsOnce();
@@ -641,7 +671,7 @@ void MCanvasOverlay::buildTopPills()
         QMenu menu(m_mainWindow);
         QAction *saveNow = menu.addAction(tr("Save Now"));
         connect(saveNow, &QAction::triggered, this, [this]() {
-            performAutoSave(true);
+            performAutoSave(true, true);
         });
         if (QAction *saveAsAct = findAction(QStringLiteral("file_save_as"))) {
             menu.addAction(saveAsAct);
@@ -2049,7 +2079,7 @@ void MCanvasOverlay::performColorDropAt(const QPoint &globalPos)
     applicator.end();
 }
 
-void MCanvasOverlay::performAutoSave(bool forceNow)
+void MCanvasOverlay::performAutoSave(bool forceNow, bool promptIfUnsaved)
 {
     if (!m_mainWindow || !m_mainWindow->activeView() || !m_mainWindow->activeView()->document()) {
         return;
@@ -2059,21 +2089,19 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
     if (!forceNow) {
         if (QApplication::mouseButtons() != Qt::NoButton ||
             (doc->image() && !doc->image()->isIdle())) {
-            QTimer::singleShot(3000, this, [this]() { performAutoSave(false); });
+            QTimer::singleShot(3000, this, [this]() { performAutoSave(false, false); });
             return;
         }
         if (!doc->isModified()) {
             return;
         }
+    } else if (!promptIfUnsaved && !doc->isModified()) {
+        // Silent forced auto-save (e.g. clicking Gallery on an unmodified blank canvas): nothing to write
+        return;
     }
 
     if (doc->isSaving() || doc->isAutosaving() || !doc->isReadWrite()) {
         return;
-    }
-
-    if (m_autoSaveDot) {
-        m_autoSaveDot->setStyleSheet(QStringLiteral("background-color: #F59E0B; border-radius: 4px;"));
-        m_autoSaveDot->setToolTip(tr("Saving…"));
     }
 
     // Never bake our temporary Grayscale Value Check adjustment layer into saved artwork!
@@ -2082,9 +2110,52 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
         removeValueCheckLayerIfPresent(false);
     }
 
+    const bool needsSaveDialog =
+        doc->path().isEmpty() || doc->isRecovered() || !QFileInfo::exists(doc->path());
+
+    // When the user explicitly clicks "Save Now" on an unsaved document, ask for name, format & location!
+    if (promptIfUnsaved && needsSaveDialog) {
+        const bool saved = m_mainWindow->saveDocument(doc, true /*saveas*/, false /*isExporting*/, false /*isAdvancedExporting*/);
+        if (saved) {
+            doc->waitForSavingToComplete();
+            const QString finalPath = doc->path();
+            if (!finalPath.isEmpty()) {
+                const QUrl url = QUrl::fromLocalFile(finalPath);
+                KisPart::instance()->addRecentURLToAllMainWindows(url);
+                KisRecentFileIconCache::instance()->reloadFileIcon(url);
+            }
+            m_lastAutoSaveText = tr("Saved at %1").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+            const QString fname = QFileInfo(finalPath).fileName();
+            MCanvasNotificationManager::instance()->notify(
+                tr("Artwork Saved"),
+                fname.isEmpty() ? tr("Saved successfully.") : tr("Saved to %1").arg(fname),
+                MCanvasNoticeKind::Success);
+            if (m_galleryWidget) {
+                m_galleryWidget->refreshLibrary();
+            }
+        }
+
+        if (hadValueCheck) {
+            toggleGrayscaleValueCheck();
+        }
+        updateDocumentPill();
+        QTimer::singleShot(450, this, [this]() {
+            updateDocumentPill();
+            if (m_galleryWidget) {
+                m_galleryWidget->refreshLibrary();
+            }
+        });
+        return;
+    }
+
+    if (m_autoSaveDot) {
+        m_autoSaveDot->setStyleSheet(QStringLiteral("background-color: #F59E0B; border-radius: 4px;"));
+        m_autoSaveDot->setToolTip(tr("Saving…"));
+    }
+
     bool ok = false;
     QString savedTargetPath = doc->path();
-    if (!savedTargetPath.isEmpty()) {
+    if (!needsSaveDialog) {
         ok = doc->save(false, nullptr);
     } else {
         const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
@@ -2120,15 +2191,24 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
     }
 
     if (ok) {
+        const QString finalPath = doc->path().isEmpty() ? savedTargetPath : doc->path();
+        if (!finalPath.isEmpty()) {
+            const QUrl url = QUrl::fromLocalFile(finalPath);
+            KisPart::instance()->addRecentURLToAllMainWindows(url);
+            KisRecentFileIconCache::instance()->reloadFileIcon(url);
+        }
         m_lastAutoSaveText = tr("Saved at %1").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
-        if (forceNow) {
-            const QString fname = QFileInfo(doc->path().isEmpty() ? savedTargetPath : doc->path()).fileName();
+        if (forceNow && promptIfUnsaved) {
+            const QString fname = QFileInfo(finalPath).fileName();
             MCanvasNotificationManager::instance()->notify(
                 tr("Artwork Saved"),
                 fname.isEmpty() ? tr("Saved successfully.") : tr("Saved to %1").arg(fname),
                 MCanvasNoticeKind::Success);
         }
-    } else if (forceNow) {
+        if (m_galleryWidget) {
+            m_galleryWidget->refreshLibrary();
+        }
+    } else if (forceNow && promptIfUnsaved) {
         MCanvasNotificationManager::instance()->notify(
             tr("Save Failed"),
             tr("Could not save document. Try Save As… to pick another folder."),
@@ -2139,8 +2219,13 @@ void MCanvasOverlay::performAutoSave(bool forceNow)
         toggleGrayscaleValueCheck();
     }
     updateDocumentPill();
-    // Refresh pill again briefly after background async save clears modified flag
-    QTimer::singleShot(400, this, &MCanvasOverlay::updateDocumentPill);
+    // Refresh pill & gallery briefly after background async save clears modified flag
+    QTimer::singleShot(450, this, [this]() {
+        updateDocumentPill();
+        if (m_galleryWidget) {
+            m_galleryWidget->refreshLibrary();
+        }
+    });
 }
 
 void MCanvasOverlay::setMinimalMode(bool enabled)
@@ -2794,7 +2879,7 @@ void MCanvasOverlay::executeRadialAction(const QString &actionId)
     } else if (actionId == QLatin1String("redo")) {
         if (QAction *a = findAction(QStringLiteral("edit_redo"))) a->trigger();
     } else if (actionId == QLatin1String("save")) {
-        performAutoSave(true);
+        performAutoSave(true, true);
     } else if (actionId == QLatin1String("onion_skin")) {
         if (QAction *a = findAction(QStringLiteral("toggle_onion_skin"))) a->trigger();
     }
@@ -3853,9 +3938,12 @@ void MCanvasOverlay::updateDocumentPill()
         return;
     }
     KisDocument *doc = m_mainWindow->activeView()->document();
-    QString title = doc->caption();
-    if (title.isEmpty()) {
+    QString title;
+    if (!doc->path().isEmpty()) {
         title = QFileInfo(doc->path()).fileName();
+    }
+    if (title.isEmpty()) {
+        title = doc->caption();
     }
     if (title.isEmpty()) {
         title = tr("Untitled");

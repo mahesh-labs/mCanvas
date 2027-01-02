@@ -127,7 +127,7 @@ private Q_SLOTS:
     void setThemeMode(int themeMode);
     void reloadCustomStyleSettings();
     void resetHudBoxPositions();
-    void performAutoSave(bool forceNow = false);
+    void performAutoSave(bool forceNow = false, bool promptIfUnsaved = false);
     void closePopover();
     void closeTimelineDrawer();
 

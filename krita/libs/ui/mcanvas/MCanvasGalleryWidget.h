@@ -8,6 +8,7 @@
 #include "MCanvasSketchbookModel.h"
 
 #include <QHash>
+#include <QIcon>
 #include <QImage>
 #include <QList>
 #include <QWidget>
@@ -46,6 +47,7 @@ private Q_SLOTS:
     void onNewSketchbookClicked();
     void onItemClicked(const QModelIndex &index);
     void onItemContextMenu(const QPoint &pos);
+    void onRecentModelDataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight);
     void rebuildUnifiedModel();
     void setFilterMode(int mode); // 0=All, 1=Sketchbooks, 2=Artworks
 
@@ -66,6 +68,7 @@ private:
 
     QList<MCanvasSketchbookSummary> m_sketchbooks;
     QHash<QString, QImage> m_coverImageCache;
+    QHash<QString, QIcon> m_artworkThumbCache;
 };
 
 #endif // MCANVAS_GALLERY_WIDGET_H
