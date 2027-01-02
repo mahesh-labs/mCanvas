@@ -10,7 +10,7 @@
 #include <QPointF>
 #include <QtGlobal>
 
-#define MCANVAS_APP_VERSION "1.0.0"
+#define MCANVAS_APP_VERSION "1.1.0"
 #define MCANVAS_GITHUB_REPO "mahesh-labs/mCanvas"
 
 namespace MCanvasCompat {

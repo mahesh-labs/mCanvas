@@ -42,7 +42,7 @@ copy_if_exists "${PKG_DIR}/mCanvas-linux-x86_64-${VER}.pkg.tar.zst" "mCanvas-lin
 copy_if_exists "${PKG_DIR}/mCanvas-linux-amd64-${VER}.deb"          "mCanvas-linux-amd64-${VER}.deb"
 copy_if_exists "${PKG_DIR}/mCanvas-linux-x86_64-${VER}.tar.xz"      "mCanvas-linux-x86_64-${VER}.tar.xz"
 
-# macOS DMG
+# macOS DMG (only included if freshly built for this exact version)
 copy_if_exists "${PKG_DIR}/mCanvas-macos-${VER}.dmg" "mCanvas-macos-${VER}.dmg"
 
 echo "==> Generating SHA256SUMS.txt..."
@@ -54,16 +54,21 @@ cat "${REL_DIR}/SHA256SUMS.txt"
 
 NOTES_FILE="${REL_DIR}/RELEASE_NOTES.md"
 cat > "${NOTES_FILE}" <<EOF
-# mCanvas ${VER}
+# mCanvas ${VER} — Sketchbook Studio
 
-Minimal, cross-platform digital painting and 2D animation studio built for desktop, tablet, and mobile workflows.
+The full power of Krita, rebuilt with a clean, minimal, touch-friendly UI — now featuring **Sketchbook Studio**.
 
-## Highlights
+## What's New in ${VER}
+- **Sketchbook Studio (\`+ New Sketchbook\`):** Bind your artworks, sketches, animated GIFs, videos, and notes into tactile physical Moleskine-style sketchbooks displayed right alongside your artworks as 3D closed book cards on the Landing Page.
+- **True 3D Perspective Page Turns & Physical Cover Opening:** Projective 3D trapezoid turning leaves with curved paper lighting, sweeping cast shadows, and a spine-gliding 3D hardcover opening across all 4 flip directions (\`Right → Left\`, \`Left → Right\`, \`Bottom → Top\`, \`Top → Bottom\`) plus Single-Page and Two-Page Spread modes.
+- **Seamless Paper Blend & Freeform Spread Editing:** One-click **Multiply Paper** blend lets white-background sketches sit seamlessly inside textured paper grain. Target either side of a spread (\`Left · P1 | Right · P2\`), drag artworks unclipped across the spine, or move items to any page in one click.
+- **Custom Covers, Page Sizes & Live Media:** Design covers with custom colors, framed artwork, embossed serif/sans/mono typography, elastic band, and silk ribbon bookmark; edit page sizes, layout, paper color, and flip direction anytime; play animated GIFs & videos directly on sketchbook pages.
+- **300 DPI PDF & Interactive 3D Web Flipbook Export:** Export print-ready PDFs or self-contained HTML5 3D spine-hinged web flipbooks you can open in any browser or host online.
+
+## Core Studio Features
 - **Minimal Studio HUD:** Icon-only floating capsules that drag & snap anywhere along any screen border with automatic horizontal/vertical orientation.
-- **Custom Appearance & Layout:** Obsidian Dark, Pure OLED Black, and Studio Light themes with configurable accent color, box curve radius, HUD opacity, and button sizes.
-- **Active-Layer Animation Studio:** Bottom Animation Drawer with one-click **Timeline ↔ Curves** switching, unified vertically resizable height, active-layer-only view, frame thumbnails (\`No\` / \`Small\` / \`Medium\` / \`Large\`), and Clip Studio–style canvas shortcuts.
-- **Cross-Platform Vector Icons & Touch Polish:** Crisp HiDPI vector icons across desktop and Android, click/tap-outside-to-close floating panels, frameless custom window chrome, and custom Android Obsidian loading screen.
-- **Built-in Auto-Save & In-App Updates:** Automatic background saving plus built-in release update checking and notifications.
+- **Active-Layer Animation Studio:** Bottom Animation Drawer with **Timeline ↔ Curves** switching, unified vertically resizable height, active-layer-only view, frame thumbnails, and Clip Studio–style canvas shortcuts.
+- **Custom Themes, Auto-Save & In-App Updates:** Obsidian Dark, Pure OLED Black, and Studio Light themes, custom accent color & corner radius, background auto-save, and built-in release update notifications.
 
 ## Downloads
 
@@ -78,7 +83,6 @@ Minimal, cross-platform digital painting and 2D animation studio built for deskt
 | **Android (Modern Phones/Tablets)** | \`mCanvas-android-arm64-v8a-${VER}.apk\` | 64-bit ARM — recommended for almost all Android devices |
 | **Android (32-bit ARM)** | \`mCanvas-android-armeabi-v7a-${VER}.apk\` | Older 32-bit ARM devices |
 | **Android (Chromebooks / Emulators)** | \`mCanvas-android-x86_64-${VER}.apk\` | 64-bit x86 Android devices |
-| **macOS** | \`mCanvas-macos-${VER}.dmg\` | macOS disk image *(built from commit \`f91868f\` — macOS build will be refreshed on next macOS runner cycle)* |
 | **Checksums** | \`SHA256SUMS.txt\` | SHA-256 verification hashes for all release files |
 EOF
 
