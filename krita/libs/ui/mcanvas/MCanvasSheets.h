@@ -51,6 +51,7 @@ Q_SIGNALS:
     void requestStartTimelapseRecording();
     void requestStartScreenRecording();
     void requestQuickExportSheet();
+    void requestSaveNow();
     void requestOpenPageProperties();
 
 private:

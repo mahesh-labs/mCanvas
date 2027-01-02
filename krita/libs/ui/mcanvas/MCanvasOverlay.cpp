@@ -629,6 +629,9 @@ void MCanvasOverlay::buildTopPills()
             startStudioRecording(true);
         });
         connect(sheet, &MCanvasActionsSheet::requestQuickExportSheet, this, &MCanvasOverlay::openQuickExportSheet);
+        connect(sheet, &MCanvasActionsSheet::requestSaveNow, this, [this]() {
+            performAutoSave(true, true);
+        });
         connect(sheet, &MCanvasActionsSheet::requestToggleReferenceWindow, this, &MCanvasOverlay::toggleReferenceWindow);
         connect(sheet, &MCanvasActionsSheet::requestToggleNavigatorWindow, this, &MCanvasOverlay::toggleNavigatorWindow);
         connect(sheet, &MCanvasActionsSheet::requestOpenSymmetryGuides, this, &MCanvasOverlay::openSymmetryGuidesPopover);
@@ -2232,16 +2235,27 @@ void MCanvasOverlay::performAutoSave(bool forceNow, bool promptIfUnsaved)
         removeValueCheckLayerIfPresent(false);
     }
 
-    const bool needsSaveDialog =
-        doc->path().isEmpty() || doc->isRecovered() || !QFileInfo::exists(doc->path());
+    const QString origPath = doc->path();
+    const bool hasDiskFile = !origPath.isEmpty() && !doc->isRecovered() && QFileInfo::exists(origPath);
+    const QString baseName = QFileInfo(origPath).fileName();
+    const bool isAutoSavePlaceholder =
+        hasDiskFile && (baseName.startsWith(QStringLiteral("_Not_Saved__")) ||
+                        baseName.startsWith(QStringLiteral("mCanvas_AutoSave_")) ||
+                        baseName.startsWith(QStringLiteral("Untitled_")));
+    const bool needsSaveDialog = !hasDiskFile || isAutoSavePlaceholder;
 
-    // When the user explicitly clicks "Save Now" on an unsaved document, ask for name, format & location!
+    // When the user explicitly clicks "Save Now" on an unsaved or auto-saved placeholder document,
+    // ask for name, format & location like a normal Save!
     if (promptIfUnsaved && needsSaveDialog) {
         const bool saved = m_mainWindow->saveDocument(doc, true /*saveas*/, false /*isExporting*/, false /*isAdvancedExporting*/);
         if (saved) {
             doc->waitForSavingToComplete();
             const QString finalPath = doc->path();
             if (!finalPath.isEmpty()) {
+                // Clean up the old _Not_Saved__ auto-save placeholder if saved to a real new path
+                if (isAutoSavePlaceholder && finalPath != origPath && QFileInfo::exists(origPath)) {
+                    QFile::remove(origPath);
+                }
                 const QUrl url = QUrl::fromLocalFile(finalPath);
                 KisPart::instance()->addRecentURLToAllMainWindows(url);
                 KisRecentFileIconCache::instance()->reloadFileIcon(url);
@@ -2277,7 +2291,7 @@ void MCanvasOverlay::performAutoSave(bool forceNow, bool promptIfUnsaved)
 
     bool ok = false;
     QString savedTargetPath = doc->path();
-    if (!needsSaveDialog) {
+    if (hasDiskFile) {
         ok = doc->save(false, nullptr);
     } else {
         const QString customSync = MCanvasTheme::loadConfig().customSyncFolder.trimmed();
@@ -4026,56 +4040,93 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
         return a.mtime > b.mtime;
     });
 
-    const QString detectedDir = !sessions.isEmpty() ? sessions.first().dirPath : effectivePreselected;
+    QString activeSourceDir = !sessions.isEmpty() ? sessions.first().dirPath : effectivePreselected;
 
     QDialog dlg(m_mainWindow);
     dlg.setWindowTitle(tr("Export Recording / Social Timelapse"));
-    dlg.setMinimumWidth(520);
+    dlg.setMinimumWidth(540);
     auto *vLay = new QVBoxLayout(&dlg);
     vLay->setContentsMargins(20, 16, 20, 18);
     vLay->setSpacing(12);
 
-    auto *hint = new QLabel(tr("Export recorded canvas timelapse or screen capture as a crisp MP4 for YouTube (16:9), Reels/TikTok/Shorts (9:16), Square (1:1), or Native aspect."), &dlg);
+    auto *hint = new QLabel(tr("Choose a recorded session, pick your destination folder & filename, and export a crisp MP4."), &dlg);
     hint->setWordWrap(true);
     hint->setStyleSheet(QStringLiteral("color: #AEAEB2; font-size: 12px; background: transparent;"));
     vLay->addWidget(hint);
 
-    // Quick session selector dropdown listing all captured recordings
-    QComboBox *sessionCombo = nullptr;
-    if (!sessions.isEmpty()) {
-        auto *sessRow = new QHBoxLayout();
-        sessRow->addWidget(new QLabel(tr("Recording:"), &dlg));
-        sessionCombo = new QComboBox(&dlg);
-        for (const RecSessionInfo &s : sessions) {
-            sessionCombo->addItem(s.label, s.dirPath);
-        }
-        sessRow->addWidget(sessionCombo, 1);
-        vLay->addLayout(sessRow);
+    // 1. Source Recording Session picker (+ optional Load Other Folder for external frames)
+    auto *sessRow = new QHBoxLayout();
+    auto *sessLbl = new QLabel(tr("Recording:"), &dlg);
+    sessLbl->setMinimumWidth(92);
+    sessRow->addWidget(sessLbl);
+    auto *sessionCombo = new QComboBox(&dlg);
+    for (const RecSessionInfo &s : sessions) {
+        sessionCombo->addItem(s.label, s.dirPath);
     }
-
-    auto *dirRow = new QHBoxLayout();
-    auto *dirEdit = new QLineEdit(detectedDir, &dlg);
-    dirEdit->setPlaceholderText(tr("Select recording folder containing .jpg/.png frames…"));
-    auto *browseBtn = new QPushButton(tr("Browse…"), &dlg);
-    browseBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
-    dirRow->addWidget(dirEdit, 1);
-    dirRow->addWidget(browseBtn);
-    vLay->addLayout(dirRow);
+    if (sessions.isEmpty()) {
+        sessionCombo->addItem(tr("No recordings found yet"), QString());
+    }
+    auto *loadOtherBtn = new QPushButton(tr("Other…"), &dlg);
+    loadOtherBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    loadOtherBtn->setToolTip(tr("Load recorded frames from a custom folder"));
+    sessRow->addWidget(sessionCombo, 1);
+    sessRow->addWidget(loadOtherBtn);
+    vLay->addLayout(sessRow);
 
     auto *frameStatusLbl = new QLabel(&dlg);
     frameStatusLbl->setWordWrap(true);
     vLay->addWidget(frameStatusLbl);
 
+    // 2. Output Save Location (Folder + Browse) and File Name
+    KConfigGroup expCfg = KSharedConfig::openConfig()->group(QStringLiteral("mCanvas"));
+    QString defaultOutDir = expCfg.readEntry(QStringLiteral("LastTimelapseExportDir"), QString()).trimmed();
+    if (defaultOutDir.isEmpty() || !QDir(defaultOutDir).exists()) {
+        defaultOutDir = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+        if (defaultOutDir.isEmpty()) defaultOutDir = QDir::homePath();
+    }
+    const QString defaultFileName = QStringLiteral("mCanvas_%1_%2.mp4")
+        .arg(m_recLiveScreenMode ? QStringLiteral("Screen") : QStringLiteral("Timelapse"))
+        .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
+
+    auto *outDirRow = new QHBoxLayout();
+    auto *outDirLbl = new QLabel(tr("Save To:"), &dlg);
+    outDirLbl->setMinimumWidth(92);
+    outDirRow->addWidget(outDirLbl);
+    auto *outDirEdit = new QLineEdit(defaultOutDir, &dlg);
+    outDirEdit->setPlaceholderText(tr("Destination folder for exported MP4…"));
+    auto *browseOutBtn = new QPushButton(tr("Browse…"), &dlg);
+    browseOutBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    outDirRow->addWidget(outDirEdit, 1);
+    outDirRow->addWidget(browseOutBtn);
+    vLay->addLayout(outDirRow);
+
+    auto *fileRow = new QHBoxLayout();
+    auto *fileLbl = new QLabel(tr("File Name:"), &dlg);
+    fileLbl->setMinimumWidth(92);
+    fileRow->addWidget(fileLbl);
+    auto *fileNameEdit = new QLineEdit(defaultFileName, &dlg);
+    fileNameEdit->setPlaceholderText(tr("Output video name (.mp4)"));
+    fileRow->addWidget(fileNameEdit, 1);
+    vLay->addLayout(fileRow);
+
+    // 3. Aspect Ratio — Native Size is DEFAULT!
+    auto *aspectRow = new QHBoxLayout();
+    auto *aspectLbl = new QLabel(tr("Size / Aspect:"), &dlg);
+    aspectLbl->setMinimumWidth(92);
+    aspectRow->addWidget(aspectLbl);
     auto *aspectCombo = new QComboBox(&dlg);
-    aspectCombo->addItem(tr("Native Aspect (Keep Original Proportions)"), QSize(0, 0));
+    aspectCombo->addItem(tr("Native Size (Keep Original Proportions)"), QSize(0, 0));
     aspectCombo->addItem(tr("9:16 Vertical — Reels / TikTok / Shorts (1080×1920)"), QSize(1080, 1920));
     aspectCombo->addItem(tr("16:9 Landscape — YouTube / X (1920×1080)"), QSize(1920, 1080));
     aspectCombo->addItem(tr("1:1 Square — Instagram Feed (1080×1080)"), QSize(1080, 1080));
-    aspectCombo->setCurrentIndex(m_recLiveScreenMode ? 0 : 2);
-    vLay->addWidget(aspectCombo);
+    aspectCombo->setCurrentIndex(0);
+    aspectRow->addWidget(aspectCombo, 1);
+    vLay->addLayout(aspectRow);
 
     auto *fpsRow = new QHBoxLayout();
-    fpsRow->addWidget(new QLabel(tr("Frame Rate:"), &dlg));
+    auto *fpsLbl = new QLabel(tr("Frame Rate:"), &dlg);
+    fpsLbl->setMinimumWidth(92);
+    fpsRow->addWidget(fpsLbl);
     auto *fpsCombo = new QComboBox(&dlg);
     fpsCombo->addItem(tr("6 fps (Slow / Short Sketch)"), 6);
     fpsCombo->addItem(tr("12 fps (Live Screen / Relaxed)"), 12);
@@ -4097,7 +4148,9 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
     vLay->addLayout(fpsRow);
 
     auto *holdRow = new QHBoxLayout();
-    holdRow->addWidget(new QLabel(tr("Hold Final Frame:"), &dlg));
+    auto *holdLbl = new QLabel(tr("Hold Final:"), &dlg);
+    holdLbl->setMinimumWidth(92);
+    holdRow->addWidget(holdLbl);
     auto *holdCombo = new QComboBox(&dlg);
     holdCombo->addItem(tr("No Hold (0s)"), 0.0);
     holdCombo->addItem(tr("1.5 seconds"), 1.5);
@@ -4111,7 +4164,7 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
     auto *cancelBtn = new QPushButton(tr("Cancel"), &dlg);
     cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
     connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
-    auto *exportBtn = new QPushButton(tr("Export MP4…"), &dlg);
+    auto *exportBtn = new QPushButton(tr("Export MP4"), &dlg);
     exportBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
     connect(exportBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
     btnRow->addWidget(cancelBtn);
@@ -4120,43 +4173,58 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
 
     auto refreshStatus = [&]() {
         QStringList found;
-        const QString resolved = resolveFramesDir(dirEdit->text(), &found);
+        const QString resolved = resolveFramesDir(activeSourceDir, &found);
+        const bool hasDest = !outDirEdit->text().trimmed().isEmpty();
         if (!resolved.isEmpty() && !found.isEmpty()) {
             frameStatusLbl->setStyleSheet(QStringLiteral("color: #34D399; font-size: 12px; font-weight: 600; background: transparent;"));
-            frameStatusLbl->setText(tr("✓ Ready: %1 frames found in %2").arg(found.size()).arg(QFileInfo(resolved).fileName()));
-            exportBtn->setEnabled(true);
+            frameStatusLbl->setText(tr("✓ Ready: %1 recorded frames").arg(found.size()));
+            exportBtn->setEnabled(hasDest);
         } else {
             frameStatusLbl->setStyleSheet(QStringLiteral("color: #F59E0B; font-size: 12px; font-weight: 600; background: transparent;"));
-            frameStatusLbl->setText(tr("⚠ No image frames found in this folder. Start Canvas Timelapse or Live Screen Recording first, or select a session folder."));
+            frameStatusLbl->setText(tr("⚠ No recorded frames selected. Record a Canvas Timelapse or Live Screen first, or click \"Other…\" to load a frames folder."));
             exportBtn->setEnabled(false);
         }
     };
 
-    if (sessionCombo) {
-        connect(sessionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int idx) {
-            if (idx >= 0) {
-                dirEdit->setText(sessionCombo->itemData(idx).toString());
-                refreshStatus();
-            }
-        });
-    }
-    connect(dirEdit, &QLineEdit::textChanged, &dlg, [&]() { refreshStatus(); });
-    connect(browseBtn, &QPushButton::clicked, &dlg, [&]() {
-        const QString picked = QFileDialog::getExistingDirectory(&dlg, tr("Select Recording Frames Folder"),
-                                                                 dirEdit->text().isEmpty() ? recordingsRootDir() : dirEdit->text());
-        if (!picked.isEmpty()) {
-            QStringList dummy;
-            const QString resolved = resolveFramesDir(picked, &dummy);
-            dirEdit->setText(resolved.isEmpty() ? picked : resolved);
+    connect(sessionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int idx) {
+        if (idx >= 0) {
+            activeSourceDir = sessionCombo->itemData(idx).toString();
             refreshStatus();
         }
     });
+    connect(loadOtherBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString picked = QFileDialog::getExistingDirectory(
+            &dlg, tr("Load External Recording Frames Folder"),
+            activeSourceDir.isEmpty() ? recordingsRootDir() : activeSourceDir);
+        if (!picked.isEmpty()) {
+            QStringList dummy;
+            const QString resolved = resolveFramesDir(picked, &dummy);
+            const QString useDir = resolved.isEmpty() ? picked : resolved;
+            activeSourceDir = useDir;
+            const QString label = QStringLiteral("%1  (%2 frames)")
+                .arg(QFileInfo(useDir).fileName()).arg(dummy.size());
+            sessionCombo->addItem(label, useDir);
+            sessionCombo->setCurrentIndex(sessionCombo->count() - 1);
+            refreshStatus();
+        }
+    });
+    connect(browseOutBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString startDir = outDirEdit->text().trimmed().isEmpty()
+            ? QStandardPaths::writableLocation(QStandardPaths::MoviesLocation)
+            : outDirEdit->text().trimmed();
+        const QString picked = QFileDialog::getExistingDirectory(&dlg, tr("Choose Export Destination Folder"), startDir);
+        if (!picked.isEmpty()) {
+            outDirEdit->setText(picked);
+            refreshStatus();
+        }
+    });
+    connect(outDirEdit, &QLineEdit::textChanged, &dlg, [&]() { refreshStatus(); });
     refreshStatus();
 
     if (dlg.exec() != QDialog::Accepted) return;
 
     QStringList frames;
-    const QString resolvedDir = resolveFramesDir(dirEdit->text(), &frames);
+    const QString resolvedDir = resolveFramesDir(activeSourceDir, &frames);
     if (resolvedDir.isEmpty() || frames.isEmpty()) {
         MCanvasNotificationManager::instance()->notify(
             tr("No Frames Found"),
@@ -4166,15 +4234,28 @@ void MCanvasOverlay::exportSocialTimelapse(const QString &preselectedDir)
     }
     QDir fd(resolvedDir);
 
+    const QString destDirStr = outDirEdit->text().trimmed();
+    QDir destDir(destDirStr);
+    if (destDirStr.isEmpty() || (!destDir.exists() && !destDir.mkpath(QStringLiteral(".")))) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Invalid Export Folder"),
+            tr("Could not access or create folder: %1").arg(destDirStr),
+            MCanvasNoticeKind::Warning);
+        return;
+    }
+    expCfg.writeEntry(QStringLiteral("LastTimelapseExportDir"), destDir.absolutePath());
+    expCfg.sync();
+
+    QString fileName = fileNameEdit->text().trimmed();
+    if (fileName.isEmpty()) fileName = defaultFileName;
+    if (!fileName.endsWith(QStringLiteral(".mp4"), Qt::CaseInsensitive)) {
+        fileName += QStringLiteral(".mp4");
+    }
+    const QString outFile = destDir.filePath(fileName);
+
     const QSize outSz = aspectCombo->currentData().toSize();
     const int fps = fpsCombo->currentData().toInt();
     const double holdSec = holdCombo->currentData().toDouble();
-    const QString tag = outSz.isEmpty() ? QStringLiteral("Native")
-                                        : QStringLiteral("%1x%2").arg(outSz.width()).arg(outSz.height());
-    const QString defaultVid = QDir(QStandardPaths::writableLocation(QStandardPaths::MoviesLocation))
-                                   .filePath(QStringLiteral("mCanvas_Recording_%1.mp4").arg(tag));
-    const QString outFile = QFileDialog::getSaveFileName(m_mainWindow, tr("Save Recording MP4"), defaultVid, tr("MP4 Video (*.mp4)"));
-    if (outFile.isEmpty()) return;
 
     // Write ffmpeg concat list (including final-frame hold & required trailing repeat line!)
     const QString listPath = QDir::temp().filePath(QStringLiteral("mcanvas_timelapse_list.txt"));

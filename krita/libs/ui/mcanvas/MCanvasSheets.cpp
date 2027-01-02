@@ -251,7 +251,12 @@ QWidget *MCanvasActionsSheet::buildFileTab(bool autoSaveEnabled, int autoSaveInt
     layout->addWidget(makeSectionLabel(tr("Document"), container));
     layout->addWidget(createActionRow(tr("New Canvas"), QStringLiteral("file_new")));
     layout->addWidget(createActionRow(tr("Open File…"), QStringLiteral("file_open")));
-    layout->addWidget(createActionRow(tr("Save Now"), QStringLiteral("file_save")));
+    layout->addWidget(createCustomRow(
+        tr("Save Now"),
+        [this]() {
+            Q_EMIT requestClosePopover();
+            Q_EMIT requestSaveNow();
+        }));
     layout->addWidget(createActionRow(tr("Save As…"), QStringLiteral("file_save_as")));
     layout->addWidget(createActionRow(tr("Export Image…"), QStringLiteral("file_export_file")));
     layout->addWidget(createCustomRow(
