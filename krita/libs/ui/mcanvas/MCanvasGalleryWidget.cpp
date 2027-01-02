@@ -4,6 +4,11 @@
 
 #include "MCanvasGalleryWidget.h"
 
+#include "MCanvasNotifications.h"
+#include "MCanvasSketchbookDialogs.h"
+#include "MCanvasSketchbookExport.h"
+#include "MCanvasTheme.h"
+
 #include "KisDocument.h"
 #include "KisMainWindow.h"
 #include "KisPart.h"
@@ -14,14 +19,18 @@
 #include <KoColor.h>
 #include <KoColorSpaceRegistry.h>
 
+#include <QDesktopServices>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListView>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
@@ -29,6 +38,9 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QStandardItem>
+#include <QStandardItemModel>
+#include <QStandardPaths>
 #include <QStyledItemDelegate>
 #include <QToolButton>
 #include <QUrl>
@@ -37,17 +49,27 @@
 
 namespace {
 
+enum GalleryItemRoles {
+    RoleIsSketchbook = Qt::UserRole + 101,
+    RoleFilePath     = Qt::UserRole + 102,
+    RoleBookIndex    = Qt::UserRole + 103
+};
+
 class GalleryCardDelegate : public QStyledItemDelegate
 {
 public:
-    explicit GalleryCardDelegate(QObject *parent = nullptr)
+    GalleryCardDelegate(const QList<MCanvasSketchbookSummary> *books,
+                        const QHash<QString, QImage> *coverCache,
+                        QObject *parent = nullptr)
         : QStyledItemDelegate(parent)
+        , m_books(books)
+        , m_coverCache(coverCache)
     {
     }
 
     QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override
     {
-        return QSize(228, 210);
+        return QSize(232, 218);
     }
 
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
@@ -58,43 +80,58 @@ public:
         const QRectF cardRect = QRectF(option.rect).adjusted(8, 8, -8, -8);
         const bool hovered = option.state & QStyle::State_MouseOver;
         const bool selected = option.state & QStyle::State_Selected;
+        const bool isBook = index.data(RoleIsSketchbook).toBool();
+
+        const QColor accent = MCanvasTheme::loadConfig().accentColor;
 
         // Card container
         QPainterPath cardPath;
         cardPath.addRoundedRect(cardRect, 14.0, 14.0);
         painter->fillPath(cardPath, hovered ? QColor("#22222C") : QColor("#181820"));
-        QColor borderColor = selected ? QColor("#3B82F6")
-                                      : (hovered ? QColor(255, 255, 255, 48) : QColor(255, 255, 255, 20));
+        QColor borderColor = selected ? accent
+                                      : (hovered ? QColor(255, 255, 255, 52) : QColor(255, 255, 255, 20));
         painter->setPen(QPen(borderColor, selected ? 1.8 : 1.0));
         painter->drawPath(cardPath);
 
         // Thumbnail preview area
         const QRectF thumbRect(cardRect.left() + 10, cardRect.top() + 10,
-                               cardRect.width() - 20, cardRect.height() - 56);
+                               cardRect.width() - 20, cardRect.height() - 58);
         QPainterPath thumbPath;
         thumbPath.addRoundedRect(thumbRect, 10.0, 10.0);
         painter->fillPath(thumbPath, QColor("#111116"));
 
-        const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
-        if (!icon.isNull()) {
-            const QPixmap pm = icon.pixmap(thumbRect.size().toSize() * 2);
-            if (!pm.isNull()) {
-                QPixmap scaled = pm.scaled(thumbRect.size().toSize(),
-                                           Qt::KeepAspectRatio,
-                                           Qt::SmoothTransformation);
-                const QPointF drawPos(
-                    thumbRect.center().x() - scaled.width() / 2.0,
-                    thumbRect.center().y() - scaled.height() / 2.0);
+        if (isBook && m_books) {
+            const int bIdx = index.data(RoleBookIndex).toInt();
+            if (bIdx >= 0 && bIdx < m_books->size()) {
+                const MCanvasSketchbookSummary &sum = m_books->at(bIdx);
+                const QImage covImg = m_coverCache ? m_coverCache->value(sum.bundleDir) : QImage();
                 painter->save();
                 painter->setClipPath(thumbPath);
-                painter->drawPixmap(drawPos, scaled);
+                MCanvasSketchbookRender::paintClosedBookThumbnail(*painter, thumbRect, sum, covImg, hovered);
                 painter->restore();
+            }
+        } else {
+            const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
+            if (!icon.isNull()) {
+                const QPixmap pm = icon.pixmap(thumbRect.size().toSize() * 2);
+                if (!pm.isNull()) {
+                    QPixmap scaled = pm.scaled(thumbRect.size().toSize(),
+                                               Qt::KeepAspectRatio,
+                                               Qt::SmoothTransformation);
+                    const QPointF drawPos(
+                        thumbRect.center().x() - scaled.width() / 2.0,
+                        thumbRect.center().y() - scaled.height() / 2.0);
+                    painter->save();
+                    painter->setClipPath(thumbPath);
+                    painter->drawPixmap(drawPos, scaled);
+                    painter->restore();
+                }
             }
         }
 
-        // Document title
+        // Title
         const QString title = index.data(Qt::DisplayRole).toString();
-        const QString fullPath = index.data(Qt::ToolTipRole).toString();
+        const QString fullPath = index.data(RoleFilePath).toString();
         const QString displayTitle = title.isEmpty() ? QFileInfo(fullPath).fileName() : title;
 
         QFont titleFont = option.font;
@@ -109,21 +146,37 @@ public:
             displayTitle, Qt::ElideRight, int(textRect.width()));
         painter->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, elided);
 
-        // Subtle folder hint
-        const QString dirName = QFileInfo(fullPath).dir().dirName();
-        if (!dirName.isEmpty()) {
+        // Subtitle (for sketchbooks: page count + spread mode; for artworks: folder name)
+        QString subText;
+        if (isBook && m_books) {
+            const int bIdx = index.data(RoleBookIndex).toInt();
+            if (bIdx >= 0 && bIdx < m_books->size()) {
+                const MCanvasSketchbookSummary &sum = m_books->at(bIdx);
+                const QString layStr = (sum.layoutMode == MCanvasBookLayoutMode::TwoPageSpread)
+                                           ? QStringLiteral("Spread") : QStringLiteral("Single");
+                subText = QStringLiteral("Sketchbook · %1 pages · %2").arg(sum.pageCount).arg(layStr);
+            }
+        } else {
+            subText = QFileInfo(fullPath).dir().dirName();
+        }
+
+        if (!subText.isEmpty()) {
             QFont subFont = option.font;
             subFont.setPixelSize(11);
             painter->setFont(subFont);
-            painter->setPen(QColor("#8E8E93"));
+            painter->setPen(isBook ? accent.lighter(135) : QColor("#8E8E93"));
             const QRectF subRect(cardRect.left() + 12, textRect.bottom(),
                                  cardRect.width() - 24, 16);
             painter->drawText(subRect, Qt::AlignLeft | Qt::AlignVCenter,
-                              painter->fontMetrics().elidedText(dirName, Qt::ElideRight, int(subRect.width())));
+                              painter->fontMetrics().elidedText(subText, Qt::ElideRight, int(subRect.width())));
         }
 
         painter->restore();
     }
+
+private:
+    const QList<MCanvasSketchbookSummary> *m_books {nullptr};
+    const QHash<QString, QImage> *m_coverCache {nullptr};
 };
 
 } // namespace
@@ -193,6 +246,12 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     });
     header->addWidget(openBtn);
 
+    auto *newBookBtn = new QPushButton(tr("+ New Sketchbook"), m_headerBar);
+    newBookBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    newBookBtn->setToolTip(tr("Create a multi-page interactive sketchbook with custom cover, 3D flips, PDF & Web export"));
+    connect(newBookBtn, &QPushButton::clicked, this, &MCanvasGalleryWidget::onNewSketchbookClicked);
+    header->addWidget(newBookBtn);
+
     auto *newBtn = new QPushButton(tr("+ New Canvas"), m_headerBar);
     newBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
     connect(newBtn, &QPushButton::clicked, this, [this]() {
@@ -203,7 +262,6 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     header->addWidget(newBtn);
 
 #ifndef Q_OS_ANDROID
-    // Subtle divider + custom frameless window controls (Min / Max / Close)
     auto *sep = new QFrame(m_headerBar);
     sep->setFixedSize(1, 22);
     sep->setStyleSheet(QStringLiteral("background-color: rgba(255,255,255,28); border: none;"));
@@ -225,11 +283,8 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     maxBtn->setToolTip(tr("Maximize / Restore"));
     connect(maxBtn, &QToolButton::clicked, this, [this]() {
         if (!m_mainWindow) return;
-        if (m_mainWindow->isMaximized()) {
-            m_mainWindow->showNormal();
-        } else {
-            m_mainWindow->showMaximized();
-        }
+        if (m_mainWindow->isMaximized()) m_mainWindow->showNormal();
+        else m_mainWindow->showMaximized();
     });
 
     auto *closeBtn = new QToolButton(m_headerBar);
@@ -266,19 +321,13 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     presetRow->setContentsMargins(0, 2, 0, 2);
     presetRow->setSpacing(10);
 
-    struct CanvasPreset {
-        QString label;
-        int w;
-        int h;
-        double dpi;
-    };
-
+    struct CanvasPreset { QString label; int w; int h; double dpi; };
     const QSize screenSz = screen() ? screen()->geometry().size() : QSize(1920, 1080);
     const QList<CanvasPreset> presets = {
         {tr("Screen (%1×%2)").arg(screenSz.width()).arg(screenSz.height()), screenSz.width(), screenSz.height(), 150.0},
         {tr("Square 2048"), 2048, 2048, 300.0},
         {tr("HD 1920×1080"), 1920, 1080, 150.0},
-        {tr("4K 3840×2160"), 3840, 2160, 300.0},
+        {tr("4K 3840×2160"), 3840, 2160, 150.0},
         {tr("Portrait 4:5"), 1600, 2000, 300.0},
         {tr("A4 Print 300 DPI"), 2480, 3508, 300.0},
     };
@@ -305,11 +354,35 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     presetScroll->setWidget(presetContainer);
     root->addWidget(presetScroll);
 
-    // ===== Recent Artworks Grid =====
-    auto *recentsTitle = new QLabel(tr("RECENT ARTWORKS"), this);
+    // ===== Library Header (Sketchbooks & Recent Artworks + Filter Pills) =====
+    auto *libHeaderRow = new QHBoxLayout();
+    libHeaderRow->setContentsMargins(0, 0, 0, 0);
+    libHeaderRow->setSpacing(8);
+
+    auto *recentsTitle = new QLabel(tr("SKETCHBOOKS & RECENT ARTWORKS"), this);
     recentsTitle->setStyleSheet(QStringLiteral(
         "color: #8E8E93; font-size: 11px; font-weight: 700; letter-spacing: 1px; background: transparent;"));
-    root->addWidget(recentsTitle);
+    libHeaderRow->addWidget(recentsTitle);
+    libHeaderRow->addStretch(1);
+
+    auto makeFilterBtn = [this](const QString &label, int mode) {
+        auto *b = new QPushButton(label, this);
+        b->setObjectName(QStringLiteral("mcanvasChipBtn"));
+        b->setCheckable(true);
+        b->setChecked(mode == 0);
+        connect(b, &QPushButton::clicked, this, [this, mode]() { setFilterMode(mode); });
+        return b;
+    };
+    m_filterAllBtn = makeFilterBtn(tr("All"), 0);
+    m_filterBooksBtn = makeFilterBtn(tr("Sketchbooks"), 1);
+    m_filterArtBtn = makeFilterBtn(tr("Artworks"), 2);
+    libHeaderRow->addWidget(m_filterAllBtn);
+    libHeaderRow->addWidget(m_filterBooksBtn);
+    libHeaderRow->addWidget(m_filterArtBtn);
+    root->addLayout(libHeaderRow);
+
+    // ===== Unified Grid (3D Book Cards + Flat Artwork Cards) =====
+    m_unifiedModel = new QStandardItemModel(this);
 
     m_gridView = new QListView(this);
     m_gridView->setObjectName(QStringLiteral("mcanvasGalleryGrid"));
@@ -320,20 +393,24 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     m_gridView->setUniformItemSizes(true);
     m_gridView->setSpacing(6);
     m_gridView->setMouseTracking(true);
+    m_gridView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_gridView->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_gridView->setItemDelegate(new GalleryCardDelegate(m_gridView));
+    m_gridView->setItemDelegate(new GalleryCardDelegate(&m_sketchbooks, &m_coverImageCache, m_gridView));
+    m_gridView->setModel(m_unifiedModel);
+
+    connect(m_gridView, &QListView::clicked, this, &MCanvasGalleryWidget::onItemClicked);
+    connect(m_gridView, &QListView::customContextMenuRequested, this, &MCanvasGalleryWidget::onItemContextMenu);
 
     KisRecentDocumentsModelWrapper *recentWrapper = KisRecentDocumentsModelWrapper::instance();
-    m_gridView->setModel(&recentWrapper->model());
-    connect(m_gridView, &QListView::clicked, this, &MCanvasGalleryWidget::onRecentClicked);
-    connect(m_gridView, &QListView::customContextMenuRequested, this, &MCanvasGalleryWidget::onRecentContextMenu);
     connect(recentWrapper, &KisRecentDocumentsModelWrapper::sigModelIsUpToDate,
-            this, &MCanvasGalleryWidget::updateEmptyState);
-    connect(&recentWrapper->model(), &QAbstractItemModel::rowsInserted, this, &MCanvasGalleryWidget::updateEmptyState);
-    connect(&recentWrapper->model(), &QAbstractItemModel::rowsRemoved, this, &MCanvasGalleryWidget::updateEmptyState);
+            this, &MCanvasGalleryWidget::rebuildUnifiedModel);
+    connect(&recentWrapper->model(), &QAbstractItemModel::rowsInserted,
+            this, &MCanvasGalleryWidget::rebuildUnifiedModel);
+    connect(&recentWrapper->model(), &QAbstractItemModel::rowsRemoved,
+            this, &MCanvasGalleryWidget::rebuildUnifiedModel);
 
     m_emptyLabel = new QLabel(
-        tr("No recent artworks yet.\nTap a Quick Start preset above, press + New Canvas, or drop an image file here."),
+        tr("No sketchbooks or artworks yet.\nPress + New Sketchbook, + New Canvas, tap a preset above, or drop an image file here."),
         this);
     m_emptyLabel->setAlignment(Qt::AlignCenter);
     m_emptyLabel->setWordWrap(true);
@@ -344,48 +421,200 @@ MCanvasGalleryWidget::MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *p
     root->addWidget(m_gridView, 1);
     root->addWidget(m_emptyLabel, 1);
 
-    updateEmptyState();
+    refreshLibrary();
+}
+
+void MCanvasGalleryWidget::refreshLibrary()
+{
+    m_sketchbooks = MCanvasSketchbookStore::listSavedSketchbooks();
+    m_coverImageCache.clear();
+    for (const MCanvasSketchbookSummary &sum : m_sketchbooks) {
+        if (!sum.coverImageAbsPath.isEmpty()) {
+            QImage img = MCanvasSketchbookStore::loadArtworkOrImageFile(sum.coverImageAbsPath);
+            if (!img.isNull()) {
+                m_coverImageCache.insert(sum.bundleDir,
+                    img.scaled(360, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            }
+        }
+    }
+    rebuildUnifiedModel();
+}
+
+void MCanvasGalleryWidget::setFilterMode(int mode)
+{
+    m_filterMode = qBound(0, mode, 2);
+    if (m_filterAllBtn) m_filterAllBtn->setChecked(m_filterMode == 0);
+    if (m_filterBooksBtn) m_filterBooksBtn->setChecked(m_filterMode == 1);
+    if (m_filterArtBtn) m_filterArtBtn->setChecked(m_filterMode == 2);
+    rebuildUnifiedModel();
+}
+
+void MCanvasGalleryWidget::rebuildUnifiedModel()
+{
+    m_unifiedModel->clear();
+
+    // 1. Add Saved Sketchbooks (distinct 3D book-shaped cards!)
+    if (m_filterMode == 0 || m_filterMode == 1) {
+        for (int i = 0; i < m_sketchbooks.size(); ++i) {
+            const MCanvasSketchbookSummary &sum = m_sketchbooks.at(i);
+            auto *item = new QStandardItem(sum.title);
+            item->setData(true, RoleIsSketchbook);
+            item->setData(sum.bundleDir, RoleFilePath);
+            item->setData(i, RoleBookIndex);
+            item->setToolTip(tr("%1 (%2 pages)\n%3").arg(sum.title).arg(sum.pageCount).arg(sum.bundleDir));
+            m_unifiedModel->appendRow(item);
+        }
+    }
+
+    // 2. Add Recent Artworks right alongside Sketchbooks
+    if (m_filterMode == 0 || m_filterMode == 2) {
+        auto &recentModel = KisRecentDocumentsModelWrapper::instance()->model();
+        const int rows = recentModel.rowCount();
+        for (int r = 0; r < rows; ++r) {
+            const QModelIndex srcIdx = recentModel.index(r, 0);
+            const QString title = srcIdx.data(Qt::DisplayRole).toString();
+            const QString path = srcIdx.data(Qt::ToolTipRole).toString();
+            const QIcon icon = qvariant_cast<QIcon>(srcIdx.data(Qt::DecorationRole));
+            auto *item = new QStandardItem(icon, title);
+            item->setData(false, RoleIsSketchbook);
+            item->setData(path, RoleFilePath);
+            item->setData(-1, RoleBookIndex);
+            item->setToolTip(path);
+            m_unifiedModel->appendRow(item);
+        }
+    }
+
+    const bool empty = (m_unifiedModel->rowCount() == 0);
+    m_gridView->setVisible(!empty);
+    m_emptyLabel->setVisible(empty);
+}
+
+void MCanvasGalleryWidget::onNewSketchbookClicked()
+{
+    MCanvasSketchbookDoc draft = MCanvasSketchbookStore::createDefaultDoc(tr("My Sketchbook"), 6);
+    MCanvasSketchbookPropertiesDialog dlg(draft, true, -1, 0, this);
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    MCanvasSketchbookDoc doc = dlg.resultDoc();
+    const int targetPages = qBound(1, dlg.initialPageCount(), 100);
+    doc.pages.clear();
+    for (int i = 0; i < targetPages; ++i) {
+        MCanvasSketchbookPage pg;
+        pg.id = QStringLiteral("p%1").arg(i + 1);
+        pg.customBgColor = doc.paperColor;
+        doc.pages.append(pg);
+    }
+
+    doc.bundleDir = MCanvasSketchbookStore::createNewBundleDir(doc.cover.title);
+    const QString covSrc = dlg.pendingCoverImageSourcePath();
+    if (!covSrc.isEmpty()) {
+        QString rel;
+        if (MCanvasSketchbookStore::importCoverImageIntoBundle(doc, covSrc, &rel)) {
+            doc.cover.coverImageRelPath = rel;
+        }
+    }
+
+    QString err;
+    if (!MCanvasSketchbookStore::saveSketchbook(doc, &err)) {
+        MCanvasNotificationManager::instance()->notify(
+            tr("Could Not Create Sketchbook"), err, MCanvasNoticeKind::Warning);
+        return;
+    }
+
+    refreshLibrary();
+    Q_EMIT requestOpenSketchbook(doc.bundleDir);
 }
 
 void MCanvasGalleryWidget::createPresetCanvas(const QString &title, int width, int height, double dpi)
 {
     KisDocument *doc = KisPart::instance()->createDocument();
-    if (!doc) {
-        return;
-    }
+    if (!doc) return;
 
     const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
     KoColor bgColor(Qt::white, cs);
-    doc->newImage(title,
-                  width,
-                  height,
-                  cs,
-                  bgColor,
-                  KisConfig::RASTER_LAYER,
-                  2,
-                  QString(),
-                  dpi / 72.0);
+    doc->newImage(title, width, height, cs, bgColor, KisConfig::RASTER_LAYER, 2, QString(), dpi / 72.0);
     KisPart::instance()->startCustomDocument(doc);
 }
 
-void MCanvasGalleryWidget::onRecentClicked(const QModelIndex &index)
+void MCanvasGalleryWidget::onItemClicked(const QModelIndex &index)
 {
-    if (!index.isValid() || !m_mainWindow) {
-        return;
-    }
-    const QString fileUrl = index.data(Qt::ToolTipRole).toString();
-    if (!fileUrl.isEmpty()) {
-        m_mainWindow->openDocument(fileUrl, KisMainWindow::None);
+    if (!index.isValid() || !m_mainWindow) return;
+    const bool isBook = index.data(RoleIsSketchbook).toBool();
+    const QString path = index.data(RoleFilePath).toString();
+    if (path.isEmpty()) return;
+
+    if (isBook) {
+        Q_EMIT requestOpenSketchbook(path);
+    } else {
+        m_mainWindow->openDocument(path, KisMainWindow::None);
     }
 }
 
-void MCanvasGalleryWidget::onRecentContextMenu(const QPoint &pos)
+void MCanvasGalleryWidget::onItemContextMenu(const QPoint &pos)
 {
-    if (!m_mainWindow) {
-        return;
-    }
+    if (!m_mainWindow) return;
     const QModelIndex index = m_gridView->indexAt(pos);
-    if (!index.isValid()) {
+    if (!index.isValid()) return;
+
+    const bool isBook = index.data(RoleIsSketchbook).toBool();
+    const QString path = index.data(RoleFilePath).toString();
+
+    if (isBook) {
+        QMenu menu(this);
+        QAction *openAct = menu.addAction(tr("Open Sketchbook"));
+        QAction *pdfAct = menu.addAction(tr("Export as PDF…"));
+        QAction *webAct = menu.addAction(tr("Export Interactive Web Book…"));
+        menu.addSeparator();
+        QAction *delAct = menu.addAction(tr("Delete Sketchbook"));
+
+        QAction *chosen = menu.exec(m_gridView->viewport()->mapToGlobal(pos));
+        if (chosen == openAct) {
+            Q_EMIT requestOpenSketchbook(path);
+        } else if (chosen == pdfAct || chosen == webAct) {
+            MCanvasSketchbookDoc doc;
+            if (!MCanvasSketchbookStore::loadSketchbook(path, &doc)) return;
+            if (chosen == pdfAct) {
+                MCanvasSketchbookExportDialog dlg(MCanvasSketchbookExportDialog::PdfMode, doc, this);
+                if (dlg.exec() == QDialog::Accepted) {
+                    const QString out = QFileDialog::getSaveFileName(
+                        this, tr("Save PDF"),
+                        QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+                            .filePath(doc.cover.title + QStringLiteral(".pdf")),
+                        tr("PDF Document (*.pdf)"));
+                    if (!out.isEmpty()) {
+                        MCanvasSketchbookExport::exportToPdf(doc, out, dlg.pdfOptions());
+                    }
+                }
+            } else {
+                MCanvasSketchbookExportDialog dlg(MCanvasSketchbookExportDialog::WebMode, doc, this);
+                if (dlg.exec() == QDialog::Accepted) {
+                    const auto wopts = dlg.webOptions();
+                    QString out = wopts.singleFileHtml
+                        ? QFileDialog::getSaveFileName(
+                              this, tr("Save Web Book"),
+                              QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+                                  .filePath(doc.cover.title + QStringLiteral("_webbook.html")),
+                              tr("HTML Web Book (*.html)"))
+                        : QFileDialog::getExistingDirectory(this, tr("Choose Web Export Folder"));
+                    if (!out.isEmpty()) {
+                        if (!wopts.singleFileHtml) out = QDir(out).filePath(doc.cover.title + QStringLiteral("_webbook"));
+                        if (MCanvasSketchbookExport::exportToWeb(doc, out, wopts)) {
+                            QDesktopServices::openUrl(QUrl::fromLocalFile(
+                                wopts.singleFileHtml ? out : QDir(out).filePath(QStringLiteral("index.html"))));
+                        }
+                    }
+                }
+            }
+        } else if (chosen == delAct) {
+            if (QMessageBox::question(this, tr("Delete Sketchbook"),
+                                      tr("Permanently delete \"%1\" and its imported pages?").arg(index.data(Qt::DisplayRole).toString()))
+                == QMessageBox::Yes) {
+                MCanvasSketchbookStore::deleteSketchbook(path);
+                refreshLibrary();
+            }
+        }
         return;
     }
 
@@ -393,19 +622,11 @@ void MCanvasGalleryWidget::onRecentContextMenu(const QPoint &pos)
     QAction *openAct = menu.addAction(tr("Open Artwork"));
     QAction *forgetAct = menu.addAction(tr("Remove from Recents"));
     QAction *chosen = menu.exec(m_gridView->viewport()->mapToGlobal(pos));
-    const QString fileUrl = index.data(Qt::ToolTipRole).toString();
-    if (chosen == openAct && !fileUrl.isEmpty()) {
-        m_mainWindow->openDocument(fileUrl, KisMainWindow::None);
-    } else if (chosen == forgetAct && !fileUrl.isEmpty()) {
-        m_mainWindow->removeRecentFile(fileUrl);
+    if (chosen == openAct && !path.isEmpty()) {
+        m_mainWindow->openDocument(path, KisMainWindow::None);
+    } else if (chosen == forgetAct && !path.isEmpty()) {
+        m_mainWindow->removeRecentFile(path);
     }
-}
-
-void MCanvasGalleryWidget::updateEmptyState()
-{
-    const bool empty = KisRecentDocumentsModelWrapper::instance()->model().rowCount() == 0;
-    m_gridView->setVisible(!empty);
-    m_emptyLabel->setVisible(empty);
 }
 
 void MCanvasGalleryWidget::showEvent(QShowEvent *event)
@@ -414,7 +635,7 @@ void MCanvasGalleryWidget::showEvent(QShowEvent *event)
     if (m_resumeBtn && m_mainWindow) {
         m_resumeBtn->setVisible(m_mainWindow->viewCount() > 0);
     }
-    updateEmptyState();
+    refreshLibrary();
 }
 
 bool MCanvasGalleryWidget::eventFilter(QObject *watched, QEvent *event)
@@ -422,11 +643,8 @@ bool MCanvasGalleryWidget::eventFilter(QObject *watched, QEvent *event)
 #ifndef Q_OS_ANDROID
     if (watched == m_headerBar && m_mainWindow) {
         if (event->type() == QEvent::MouseButtonDblClick) {
-            if (m_mainWindow->isMaximized()) {
-                m_mainWindow->showNormal();
-            } else {
-                m_mainWindow->showMaximized();
-            }
+            if (m_mainWindow->isMaximized()) m_mainWindow->showNormal();
+            else m_mainWindow->showMaximized();
             return true;
         }
         if (event->type() == QEvent::MouseButtonPress) {
@@ -450,13 +668,15 @@ void MCanvasGalleryWidget::dragEnterEvent(QDragEnterEvent *event)
 
 void MCanvasGalleryWidget::dropEvent(QDropEvent *event)
 {
-    if (!m_mainWindow || !event->mimeData()->hasUrls()) {
-        return;
-    }
+    if (!m_mainWindow || !event->mimeData()->hasUrls()) return;
     for (const QUrl &url : event->mimeData()->urls()) {
-        if (url.isLocalFile()) {
-            m_mainWindow->openDocument(url.toLocalFile(), KisMainWindow::None);
+        if (!url.isLocalFile()) continue;
+        const QString local = url.toLocalFile();
+        if (local.endsWith(QStringLiteral(".mcb")) && QFileInfo(local).isDir()) {
+            Q_EMIT requestOpenSketchbook(local);
+            break;
         }
+        m_mainWindow->openDocument(local, KisMainWindow::None);
     }
     event->acceptProposedAction();
 }

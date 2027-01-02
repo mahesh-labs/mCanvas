@@ -5,15 +5,22 @@
 #ifndef MCANVAS_GALLERY_WIDGET_H
 #define MCANVAS_GALLERY_WIDGET_H
 
+#include "MCanvasSketchbookModel.h"
+
+#include <QHash>
+#include <QImage>
+#include <QList>
 #include <QWidget>
 
 class KisMainWindow;
 class QLabel;
 class QListView;
 class QModelIndex;
+class QPushButton;
+class QStandardItemModel;
 
 /**
- * Clean, mobile-friendly Artwork Gallery replacing Krita's cluttered Welcome Page
+ * Clean, mobile-friendly Artwork & Sketchbook Gallery replacing Krita's Welcome Page
  * when Minimal Studio Mode is active.
  */
 class MCanvasGalleryWidget : public QWidget
@@ -23,8 +30,11 @@ class MCanvasGalleryWidget : public QWidget
 public:
     explicit MCanvasGalleryWidget(KisMainWindow *mainWindow, QWidget *parent = nullptr);
 
+    void refreshLibrary();
+
 Q_SIGNALS:
     void requestSwitchToClassicUI();
+    void requestOpenSketchbook(const QString &bundleDir);
 
 protected:
     void dragEnterEvent(QDragEnterEvent *event) override;
@@ -33,9 +43,11 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private Q_SLOTS:
-    void onRecentClicked(const QModelIndex &index);
-    void onRecentContextMenu(const QPoint &pos);
-    void updateEmptyState();
+    void onNewSketchbookClicked();
+    void onItemClicked(const QModelIndex &index);
+    void onItemContextMenu(const QPoint &pos);
+    void rebuildUnifiedModel();
+    void setFilterMode(int mode); // 0=All, 1=Sketchbooks, 2=Artworks
 
 private:
     void createPresetCanvas(const QString &title, int width, int height, double dpi);
@@ -43,8 +55,17 @@ private:
     KisMainWindow *m_mainWindow {nullptr};
     QWidget *m_headerBar {nullptr};
     QListView *m_gridView {nullptr};
+    QStandardItemModel *m_unifiedModel {nullptr};
     QLabel *m_emptyLabel {nullptr};
-    class QPushButton *m_resumeBtn {nullptr};
+    QPushButton *m_resumeBtn {nullptr};
+
+    QPushButton *m_filterAllBtn {nullptr};
+    QPushButton *m_filterBooksBtn {nullptr};
+    QPushButton *m_filterArtBtn {nullptr};
+    int m_filterMode {0}; // 0=All, 1=Sketchbooks, 2=Artworks
+
+    QList<MCanvasSketchbookSummary> m_sketchbooks;
+    QHash<QString, QImage> m_coverImageCache;
 };
 
 #endif // MCANVAS_GALLERY_WIDGET_H

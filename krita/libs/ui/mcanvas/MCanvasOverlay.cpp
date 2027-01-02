@@ -10,6 +10,8 @@
 #include "MCanvasNotifications.h"
 #include "MCanvasPopover.h"
 #include "MCanvasSheets.h"
+#include "MCanvasSketchbookModel.h"
+#include "MCanvasSketchbookWidget.h"
 #include "MCanvasTheme.h"
 #include "MCanvasTouchSlider.h"
 #include "MCanvasUpdater.h"
@@ -210,6 +212,29 @@ MCanvasOverlay::MCanvasOverlay(KisMainWindow *mainWindow)
     m_galleryWidget = new MCanvasGalleryWidget(m_mainWindow, m_mainWindow);
     connect(m_galleryWidget, &MCanvasGalleryWidget::requestSwitchToClassicUI, this, [this]() {
         setMinimalMode(false);
+    });
+
+    m_sketchbookWidget = new MCanvasSketchbookWidget(m_mainWindow, m_mainWindow);
+    m_sketchbookWidget->hide();
+    connect(m_galleryWidget, &MCanvasGalleryWidget::requestOpenSketchbook, this, [this](const QString &bundleDir) {
+        MCanvasSketchbookDoc doc;
+        if (!MCanvasSketchbookStore::loadSketchbook(bundleDir, &doc)) {
+            return;
+        }
+        closePopover();
+        closeTimelineDrawer();
+        m_sketchbookWidget->openSketchbook(doc);
+        m_sketchbookWidget->setGeometry(m_mainWindow->rect());
+        m_sketchbookWidget->show();
+        m_sketchbookWidget->raise();
+        syncChromeState();
+    });
+    connect(m_sketchbookWidget, &MCanvasSketchbookWidget::closedAndSaved, this, [this]() {
+        m_sketchbookWidget->hide();
+        if (m_galleryWidget) {
+            m_galleryWidget->refreshLibrary();
+        }
+        syncChromeState();
     });
 
     m_popover = new MCanvasPopover(m_mainWindow);
@@ -1961,6 +1986,9 @@ bool MCanvasOverlay::isCanvasVisible() const
     if (m_galleryWidget && m_galleryWidget->isVisible()) {
         return false;
     }
+    if (m_sketchbookWidget && m_sketchbookWidget->isVisible()) {
+        return false;
+    }
     return true;
 }
 
@@ -2126,6 +2154,10 @@ void MCanvasOverlay::updateGeometry()
 
     if (m_popover->isVisible()) {
         m_popover->repositionInParent();
+    }
+    if (m_sketchbookWidget && m_sketchbookWidget->isVisible()) {
+        m_sketchbookWidget->setGeometry(0, 0, w, h);
+        m_sketchbookWidget->raise();
     }
     if (m_toastHost && m_toastHost->isVisible()) {
         m_toastHost->repositionInParent();
@@ -2601,10 +2633,14 @@ bool MCanvasOverlay::eventFilter(QObject *watched, QEvent *event)
     }
 
 #ifdef Q_OS_ANDROID
-    // Android Back Button: Popover -> Animation Timeline -> Gallery
+    // Android Back Button: Sketchbook -> Popover -> Animation Timeline -> Gallery
     if (event->type() == QEvent::KeyRelease) {
         auto *ke = static_cast<QKeyEvent *>(event);
         if (ke->key() == Qt::Key_Back) {
+            if (m_sketchbookWidget && m_sketchbookWidget->isVisible()) {
+                QMetaObject::invokeMethod(m_sketchbookWidget, "onBackToGallery");
+                return true;
+            }
             if (m_popover && m_popover->isVisible()) {
                 closePopover();
                 return true;

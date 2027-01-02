@@ -1,0 +1,885 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "MCanvasSketchbookDialogs.h"
+
+#include "MCanvasIcons.h"
+#include "MCanvasTheme.h"
+
+#include <QButtonGroup>
+#include <QCheckBox>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
+#include <QSlider>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QToolButton>
+#include <QVBoxLayout>
+#include <QWindow>
+#include <QtMath>
+
+namespace {
+
+qreal unitToPixels(qreal val, int unitIndex, qreal dpi)
+{
+    switch (unitIndex) {
+    case 1: return val * dpi;        // in
+    case 2: return val * dpi / 2.54; // cm
+    case 3: return val * dpi / 25.4; // mm
+    default: return val;             // px
+    }
+}
+
+qreal pixelsToUnit(qreal px, int unitIndex, qreal dpi)
+{
+    const qreal safeDpi = qMax(1.0, dpi);
+    switch (unitIndex) {
+    case 1: return px / safeDpi;
+    case 2: return px * 2.54 / safeDpi;
+    case 3: return px * 25.4 / safeDpi;
+    default: return px;
+    }
+}
+
+QLabel *makeSectionTitle(const QString &text, QWidget *parent)
+{
+    auto *lbl = new QLabel(text.toUpper(), parent);
+    lbl->setStyleSheet(QStringLiteral(
+        "color: #8E8E93; font-size: 11px; font-weight: 700; letter-spacing: 0.9px; "
+        "padding-top: 4px; background: transparent; border: none;"));
+    return lbl;
+}
+
+void styleColorButton(QPushButton *btn, const QColor &col)
+{
+    if (!btn) return;
+    btn->setStyleSheet(QStringLiteral(
+        "QPushButton { background-color: %1; border: 2px solid rgba(255,255,255,90); "
+        "border-radius: 10px; min-width: 34px; min-height: 24px; } "
+        "QPushButton:hover { border-color: #FFFFFF; }").arg(col.name()));
+}
+
+class LiveCoverPreviewWidget : public QWidget
+{
+public:
+    explicit LiveCoverPreviewWidget(const MCanvasSketchbookDoc *doc,
+                                    const QImage *coverImg,
+                                    QWidget *parent = nullptr)
+        : QWidget(parent)
+        , m_doc(doc)
+        , m_coverImg(coverImg)
+    {
+        setMinimumSize(180, 230);
+        setMaximumHeight(240);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.fillRect(rect(), QColor("#121218"));
+
+        if (!m_doc) return;
+        const qreal aspect = qBound(0.55,
+                                    qreal(qMax(1, m_doc->pageWidthPx)) / qreal(qMax(1, m_doc->pageHeightPx)),
+                                    1.45);
+        const qreal availW = width() - 44.0;
+        const qreal availH = height() - 36.0;
+        qreal cw = availH * aspect;
+        qreal ch = availH;
+        if (cw > availW) {
+            cw = availW;
+            ch = cw / aspect;
+        }
+        const QRectF r((width() - cw) * 0.5 - 3.0, (height() - ch) * 0.5 - 4.0, cw, ch);
+        MCanvasSketchbookRender::paintFrontCover(p, r, *m_doc, m_coverImg ? *m_coverImg : QImage(), true);
+    }
+
+private:
+    const MCanvasSketchbookDoc *m_doc {nullptr};
+    const QImage *m_coverImg {nullptr};
+};
+
+} // namespace
+
+MCanvasSketchbookPropertiesDialog::MCanvasSketchbookPropertiesDialog(const MCanvasSketchbookDoc &initialDoc,
+                                                                     bool creatingNew,
+                                                                     int activePageIndex,
+                                                                     int initialTab,
+                                                                     QWidget *parent)
+    : QDialog(parent)
+    , m_doc(initialDoc)
+    , m_creatingNew(creatingNew)
+    , m_activePageIndex(activePageIndex)
+    , m_currentUnit(qBound(0, initialDoc.unitIndex, 3))
+{
+    setWindowTitle(creatingNew ? tr("New Sketchbook") : tr("Sketchbook & Page Properties"));
+    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    setModal(true);
+    setProperty("mcanvasDecorated", true);
+    setProperty("mcanvasFrameless", true);
+    resize(620, 690);
+    setMinimumSize(460, 540);
+
+    refreshCoverPreviewImage();
+
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+
+    auto *frame = new QFrame(this);
+    frame->setObjectName(QStringLiteral("mcanvasDialogFrame"));
+    outer->addWidget(frame);
+
+    auto *root = new QVBoxLayout(frame);
+    root->setContentsMargins(20, 16, 20, 18);
+    root->setSpacing(12);
+
+    // ===== Draggable Header =====
+    m_dragHeader = new QWidget(frame);
+    m_dragHeader->setCursor(Qt::OpenHandCursor);
+    m_dragHeader->installEventFilter(this);
+    auto *topRow = new QHBoxLayout(m_dragHeader);
+    topRow->setContentsMargins(0, 0, 0, 0);
+    topRow->setSpacing(10);
+
+    auto *heading = new QLabel(creatingNew ? tr("New Sketchbook") : tr("Sketchbook & Page Properties"), m_dragHeader);
+    heading->setStyleSheet(QStringLiteral(
+        "color: #FFFFFF; font-size: 18px; font-weight: 700; background: transparent; border: none;"));
+    topRow->addWidget(heading);
+    topRow->addStretch(1);
+
+    const bool isLight = (MCanvasTheme::loadConfig().themeMode == MCanvasTheme::StudioLight);
+    auto *closeBtn = new QToolButton(m_dragHeader);
+    closeBtn->setObjectName(QStringLiteral("mcanvasWinCloseBtn"));
+    closeBtn->setCursor(Qt::ArrowCursor);
+    closeBtn->setIcon(MCanvasIcons::icon(QStringLiteral("close"), isLight, 16));
+    closeBtn->setIconSize(QSize(16, 16));
+    closeBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    connect(closeBtn, &QToolButton::clicked, this, &QDialog::reject);
+    topRow->addWidget(closeBtn);
+    root->addWidget(m_dragHeader);
+
+    // ===== Segmented Tabs: Page Size | Book & Flip | Cover Designer =====
+    auto *segFrame = new QFrame(frame);
+    segFrame->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: #0E0E13; border: 1px solid rgba(255,255,255,14); border-radius: 12px; }"));
+    auto *segLayout = new QHBoxLayout(segFrame);
+    segLayout->setContentsMargins(4, 4, 4, 4);
+    segLayout->setSpacing(4);
+
+    auto *tabGroup = new QButtonGroup(this);
+    tabGroup->setExclusive(true);
+    const QStringList tabTitles = {tr("Page Size"), tr("Layout && Flip"), tr("Cover Designer")};
+    for (int i = 0; i < tabTitles.size(); ++i) {
+        auto *btn = new QPushButton(tabTitles[i], segFrame);
+        btn->setObjectName(QStringLiteral("mcanvasSegBtn"));
+        btn->setCheckable(true);
+        if (i == qBound(0, initialTab, 2)) btn->setChecked(true);
+        tabGroup->addButton(btn, i);
+        segLayout->addWidget(btn, 1);
+    }
+    root->addWidget(segFrame);
+
+    m_tabs = new QStackedWidget(frame);
+    connect(tabGroup, &QButtonGroup::idClicked, m_tabs, &QStackedWidget::setCurrentIndex);
+
+    // =========================================================================
+    // TAB 0: PAGE SIZE (all New Canvas presets, units, swap, DPI)
+    // =========================================================================
+    auto *sizeScroll = new QScrollArea(m_tabs);
+    sizeScroll->setWidgetResizable(true);
+    sizeScroll->setFrameShape(QFrame::NoFrame);
+    sizeScroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+    auto *sizePage = new QWidget(sizeScroll);
+    auto *sizeLayout = new QVBoxLayout(sizePage);
+    sizeLayout->setContentsMargins(2, 4, 6, 4);
+    sizeLayout->setSpacing(10);
+
+    sizeLayout->addWidget(makeSectionTitle(tr("Page Size Presets (Per Single Page)"), sizePage));
+    auto *presetGrid = new QGridLayout();
+    presetGrid->setSpacing(6);
+
+    const QSize screenSz = screen() ? screen()->geometry().size() : QSize(1920, 1080);
+    struct PresetDef { QString label; int w; int h; double dpi; };
+    const QList<PresetDef> presets = {
+        {tr("Moleskine Portrait"), 1600, 2200, 300.0},
+        {tr("Moleskine Landscape"), 2200, 1600, 300.0},
+        {tr("Square 2K"), 2048, 2048, 300.0},
+        {tr("Portrait 4:5"), 1600, 2000, 300.0},
+        {tr("A5 300 DPI"), 1748, 2480, 300.0},
+        {tr("A4 300 DPI"), 2480, 3508, 300.0},
+        {tr("A3 300 DPI"), 3508, 4961, 300.0},
+        {tr("Comic US"), 2063, 3075, 300.0},
+        {tr("Manga B5"), 2150, 3035, 300.0},
+        {tr("HD 1080p"), 1920, 1080, 150.0},
+        {tr("4K UHD"), 3840, 2160, 150.0},
+        {tr("Screen"), screenSz.width(), screenSz.height(), 150.0},
+    };
+    for (int i = 0; i < presets.size(); ++i) {
+        const auto &pr = presets[i];
+        auto *chip = new QPushButton(pr.label, sizePage);
+        chip->setObjectName(QStringLiteral("mcanvasChipBtn"));
+        connect(chip, &QPushButton::clicked, this, [this, pr]() {
+            applyPageSizePreset(pr.w, pr.h, pr.dpi);
+        });
+        presetGrid->addWidget(chip, i / 3, i % 3);
+    }
+    sizeLayout->addLayout(presetGrid);
+
+    sizeLayout->addWidget(makeSectionTitle(tr("Custom Page Dimensions"), sizePage));
+    auto *dimCard = new QFrame(sizePage);
+    dimCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *dimGrid = new QGridLayout(dimCard);
+    dimGrid->setContentsMargins(14, 14, 14, 14);
+    dimGrid->setSpacing(10);
+
+    m_widthSpin = new QDoubleSpinBox(dimCard);
+    m_widthSpin->setRange(1.0, 20000.0);
+    m_widthSpin->setDecimals(m_currentUnit == 0 ? 0 : 2);
+    m_widthSpin->setValue(pixelsToUnit(m_doc.pageWidthPx, m_currentUnit, m_doc.dpi));
+
+    m_heightSpin = new QDoubleSpinBox(dimCard);
+    m_heightSpin->setRange(1.0, 20000.0);
+    m_heightSpin->setDecimals(m_currentUnit == 0 ? 0 : 2);
+    m_heightSpin->setValue(pixelsToUnit(m_doc.pageHeightPx, m_currentUnit, m_doc.dpi));
+
+    auto *swapBtn = new QPushButton(QStringLiteral("⇄"), dimCard);
+    swapBtn->setFixedSize(40, 34);
+    swapBtn->setToolTip(tr("Swap Width and Height"));
+    connect(swapBtn, &QPushButton::clicked, this, &MCanvasSketchbookPropertiesDialog::onSwapDimensions);
+
+    m_unitCombo = new QComboBox(dimCard);
+    m_unitCombo->addItems({tr("Pixels (px)"), tr("Inches (in)"), tr("Centimeters (cm)"), tr("Millimeters (mm)")});
+    m_unitCombo->setCurrentIndex(m_currentUnit);
+    connect(m_unitCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MCanvasSketchbookPropertiesDialog::onUnitChanged);
+
+    m_dpiSpin = new QDoubleSpinBox(dimCard);
+    m_dpiSpin->setRange(36.0, 2400.0);
+    m_dpiSpin->setDecimals(1);
+    m_dpiSpin->setValue(m_doc.dpi);
+    m_dpiSpin->setSuffix(QStringLiteral(" ppi"));
+
+    dimGrid->addWidget(new QLabel(tr("Page Width"), dimCard), 0, 0);
+    dimGrid->addWidget(new QLabel(tr("Page Height"), dimCard), 0, 2);
+    dimGrid->addWidget(m_widthSpin, 1, 0);
+    dimGrid->addWidget(swapBtn, 1, 1);
+    dimGrid->addWidget(m_heightSpin, 1, 2);
+    dimGrid->addWidget(new QLabel(tr("Units"), dimCard), 2, 0);
+    dimGrid->addWidget(new QLabel(tr("Resolution"), dimCard), 2, 2);
+    dimGrid->addWidget(m_unitCombo, 3, 0);
+    dimGrid->addWidget(m_dpiSpin, 3, 2);
+    dimGrid->setColumnStretch(0, 1);
+    dimGrid->setColumnStretch(2, 1);
+    sizeLayout->addWidget(dimCard);
+
+    connect(m_widthSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MCanvasSketchbookPropertiesDialog::updateSummaryAndPreview);
+    connect(m_heightSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MCanvasSketchbookPropertiesDialog::updateSummaryAndPreview);
+    connect(m_dpiSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MCanvasSketchbookPropertiesDialog::updateSummaryAndPreview);
+
+    sizeLayout->addStretch(1);
+    sizeScroll->setWidget(sizePage);
+    m_tabs->addWidget(sizeScroll);
+
+    // =========================================================================
+    // TAB 1: LAYOUT, 4-WAY PAGE FLIP & PAPER PROPERTIES
+    // =========================================================================
+    auto *layScroll = new QScrollArea(m_tabs);
+    layScroll->setWidgetResizable(true);
+    layScroll->setFrameShape(QFrame::NoFrame);
+    layScroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+    auto *layPage = new QWidget(layScroll);
+    auto *layLayout = new QVBoxLayout(layPage);
+    layLayout->setContentsMargins(2, 4, 6, 4);
+    layLayout->setSpacing(10);
+
+    layLayout->addWidget(makeSectionTitle(tr("Book Binding & Flip Direction"), layPage));
+    auto *bindCard = new QFrame(layPage);
+    bindCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *bindForm = new QFormLayout(bindCard);
+    bindForm->setContentsMargins(14, 14, 14, 14);
+    bindForm->setSpacing(10);
+
+    m_layoutCombo = new QComboBox(bindCard);
+    m_layoutCombo->addItem(tr("Two-Page Spread (Open Book)"), int(MCanvasBookLayoutMode::TwoPageSpread));
+    m_layoutCombo->addItem(tr("Single Page (Sketchpad)"), int(MCanvasBookLayoutMode::SinglePage));
+    m_layoutCombo->setCurrentIndex(int(m_doc.layoutMode));
+    connect(m_layoutCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        m_doc.layoutMode = static_cast<MCanvasBookLayoutMode>(qBound(0, idx, 1));
+        updateSummaryAndPreview();
+    });
+    bindForm->addRow(tr("Page Layout"), m_layoutCombo);
+
+    m_flipDirCombo = new QComboBox(bindCard);
+    m_flipDirCombo->addItem(tr("Right → Left (Western Book)"), int(MCanvasBookFlipDir::RightToLeft));
+    m_flipDirCombo->addItem(tr("Left → Right (Manga / RTL Book)"), int(MCanvasBookFlipDir::LeftToRight));
+    m_flipDirCombo->addItem(tr("Bottom → Top (Top-Bound Flip Pad)"), int(MCanvasBookFlipDir::BottomToTop));
+    m_flipDirCombo->addItem(tr("Top → Bottom (Bottom-Bound Flip Pad)"), int(MCanvasBookFlipDir::TopToBottom));
+    m_flipDirCombo->setCurrentIndex(int(m_doc.flipDir));
+    connect(m_flipDirCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        m_doc.flipDir = static_cast<MCanvasBookFlipDir>(qBound(0, idx, 3));
+        updateSummaryAndPreview();
+    });
+    bindForm->addRow(tr("Flip Direction"), m_flipDirCombo);
+
+    if (m_creatingNew) {
+        m_initialPagesSpin = new QSpinBox(bindCard);
+        m_initialPagesSpin->setRange(1, 100);
+        m_initialPagesSpin->setValue(qMax(2, m_doc.pages.size()));
+        m_initialPagesSpin->setSuffix(tr(" pages"));
+        bindForm->addRow(tr("Initial Pages"), m_initialPagesSpin);
+    }
+    layLayout->addWidget(bindCard);
+
+    layLayout->addWidget(makeSectionTitle(tr("Book Paper Stock"), layPage));
+    auto *paperCard = new QFrame(layPage);
+    paperCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *paperV = new QVBoxLayout(paperCard);
+    paperV->setContentsMargins(14, 14, 14, 14);
+    paperV->setSpacing(10);
+
+    auto *swatchRow = new QHBoxLayout();
+    swatchRow->setSpacing(8);
+    const QList<QPair<QString, QColor>> paperSwatches = {
+        {tr("Warm Cream"), QColor("#F4EFE6")},
+        {tr("Natural White"), QColor("#FAF9F6")},
+        {tr("Aged Ivory"), QColor("#EAE0CC")},
+        {tr("Kraft Tan"), QColor("#D6BE99")},
+        {tr("Toned Gray"), QColor("#CFCFD4")},
+        {tr("Charcoal"), QColor("#1E1E26")},
+    };
+    for (const auto &sw : paperSwatches) {
+        auto *b = new QPushButton(paperCard);
+        b->setToolTip(sw.first);
+        b->setFixedSize(28, 28);
+        b->setStyleSheet(QStringLiteral(
+            "QPushButton { background:%1; border:2px solid rgba(255,255,255,60); border-radius:14px; }"
+            "QPushButton:hover { border-color:#FFFFFF; }").arg(sw.second.name()));
+        connect(b, &QPushButton::clicked, this, [this, col = sw.second]() {
+            m_doc.paperColor = col;
+            styleColorButton(m_paperColorBtn, col);
+            updateSummaryAndPreview();
+        });
+        swatchRow->addWidget(b);
+    }
+    m_paperColorBtn = new QPushButton(tr("Custom…"), paperCard);
+    styleColorButton(m_paperColorBtn, m_doc.paperColor);
+    connect(m_paperColorBtn, &QPushButton::clicked, this, [this]() {
+        const QColor c = QColorDialog::getColor(m_doc.paperColor, this, tr("Paper Color"));
+        if (c.isValid()) {
+            m_doc.paperColor = c;
+            styleColorButton(m_paperColorBtn, c);
+            updateSummaryAndPreview();
+        }
+    });
+    swatchRow->addWidget(m_paperColorBtn);
+    swatchRow->addStretch(1);
+    paperV->addLayout(swatchRow);
+
+    m_paperGrainCheck = new QCheckBox(tr("Subtle paper grain / tooth texture"), paperCard);
+    m_paperGrainCheck->setChecked(m_doc.paperGrain);
+    connect(m_paperGrainCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_doc.paperGrain = on;
+    });
+    paperV->addWidget(m_paperGrainCheck);
+
+    m_roundedCornersCheck = new QCheckBox(tr("Rounded Moleskine-style outer page corners"), paperCard);
+    m_roundedCornersCheck->setChecked(m_doc.roundedCorners);
+    connect(m_roundedCornersCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_doc.roundedCorners = on;
+        updateSummaryAndPreview();
+    });
+    paperV->addWidget(m_roundedCornersCheck);
+    layLayout->addWidget(paperCard);
+
+    // Per-page override section when editing an active page inside an open sketchbook
+    if (!m_creatingNew && m_activePageIndex >= 0 && m_activePageIndex < m_doc.pages.size()) {
+        layLayout->addWidget(makeSectionTitle(tr("Current Page (%1) Override").arg(m_activePageIndex + 1), layPage));
+        auto *pgCard = new QFrame(layPage);
+        pgCard->setObjectName(QStringLiteral("mcanvasCard"));
+        auto *pgRow = new QHBoxLayout(pgCard);
+        pgRow->setContentsMargins(14, 12, 14, 12);
+        pgRow->setSpacing(10);
+
+        MCanvasSketchbookPage &pg = m_doc.pages[m_activePageIndex];
+        m_pageCustomBgCheck = new QCheckBox(tr("Custom color for Page %1").arg(m_activePageIndex + 1), pgCard);
+        m_pageCustomBgCheck->setChecked(pg.useCustomBg);
+        m_pageCustomBgBtn = new QPushButton(pgCard);
+        styleColorButton(m_pageCustomBgBtn, pg.customBgColor);
+        m_pageCustomBgBtn->setEnabled(pg.useCustomBg);
+        connect(m_pageCustomBgCheck, &QCheckBox::toggled, this, [this](bool on) {
+            m_doc.pages[m_activePageIndex].useCustomBg = on;
+            m_pageCustomBgBtn->setEnabled(on);
+        });
+        connect(m_pageCustomBgBtn, &QPushButton::clicked, this, [this]() {
+            const QColor c = QColorDialog::getColor(m_doc.pages[m_activePageIndex].customBgColor, this, tr("Page Background"));
+            if (c.isValid()) {
+                m_doc.pages[m_activePageIndex].customBgColor = c;
+                styleColorButton(m_pageCustomBgBtn, c);
+            }
+        });
+
+        m_pageGrainCheck = new QCheckBox(tr("Paper grain"), pgCard);
+        m_pageGrainCheck->setChecked(pg.showPaperGrain);
+        connect(m_pageGrainCheck, &QCheckBox::toggled, this, [this](bool on) {
+            m_doc.pages[m_activePageIndex].showPaperGrain = on;
+        });
+
+        pgRow->addWidget(m_pageCustomBgCheck);
+        pgRow->addWidget(m_pageCustomBgBtn);
+        pgRow->addStretch(1);
+        pgRow->addWidget(m_pageGrainCheck);
+        layLayout->addWidget(pgCard);
+    }
+
+    layLayout->addStretch(1);
+    layScroll->setWidget(layPage);
+    m_tabs->addWidget(layScroll);
+
+    // =========================================================================
+    // TAB 2: COVER DESIGNER (Live 3D Preview + Material + Cover Art + Strap/Ribbon)
+    // =========================================================================
+    auto *covScroll = new QScrollArea(m_tabs);
+    covScroll->setWidgetResizable(true);
+    covScroll->setFrameShape(QFrame::NoFrame);
+    covScroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
+    auto *covPage = new QWidget(covScroll);
+    auto *covOuter = new QVBoxLayout(covPage);
+    covOuter->setContentsMargins(2, 4, 6, 4);
+    covOuter->setSpacing(10);
+
+    // Live 3D Book Cover Preview Card
+    auto *previewFrame = new QFrame(covPage);
+    previewFrame->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *previewLay = new QVBoxLayout(previewFrame);
+    previewLay->setContentsMargins(8, 8, 8, 8);
+    m_coverPreviewWidget = new LiveCoverPreviewWidget(&m_doc, &m_coverPreviewImg, previewFrame);
+    previewLay->addWidget(m_coverPreviewWidget);
+    covOuter->addWidget(previewFrame);
+
+    auto *covCard = new QFrame(covPage);
+    covCard->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *covForm = new QFormLayout(covCard);
+    covForm->setContentsMargins(14, 14, 14, 14);
+    covForm->setSpacing(10);
+
+    m_titleEdit = new QLineEdit(m_doc.cover.title, covCard);
+    m_titleEdit->setPlaceholderText(tr("Sketchbook Title…"));
+    connect(m_titleEdit, &QLineEdit::textChanged, this, [this](const QString &t) {
+        m_doc.cover.title = t;
+        updateSummaryAndPreview();
+    });
+    covForm->addRow(tr("Title"), m_titleEdit);
+
+    m_subtitleEdit = new QLineEdit(m_doc.cover.subtitle, covCard);
+    m_subtitleEdit->setPlaceholderText(tr("Author, Vol. 1, 2027… (optional)"));
+    connect(m_subtitleEdit, &QLineEdit::textChanged, this, [this](const QString &t) {
+        m_doc.cover.subtitle = t;
+        updateSummaryAndPreview();
+    });
+    covForm->addRow(tr("Subtitle"), m_subtitleEdit);
+
+    // Cover Material Colors
+    auto *covSwatches = new QWidget(covCard);
+    auto *covSwLay = new QHBoxLayout(covSwatches);
+    covSwLay->setContentsMargins(0, 0, 0, 0);
+    covSwLay->setSpacing(6);
+    const QList<QColor> coverColors = {
+        QColor("#1D1C24"), QColor("#3B2820"), QColor("#1D352B"),
+        QColor("#5C1E26"), QColor("#22324A"), QColor("#3C2E4F"), QColor("#C8BCA8")
+    };
+    for (const QColor &c : coverColors) {
+        auto *sw = new QPushButton(covSwatches);
+        sw->setFixedSize(24, 24);
+        sw->setStyleSheet(QStringLiteral(
+            "QPushButton { background:%1; border:2px solid rgba(255,255,255,65); border-radius:12px; }"
+            "QPushButton:hover { border-color:#FFFFFF; }").arg(c.name()));
+        connect(sw, &QPushButton::clicked, this, [this, c]() {
+            m_doc.cover.coverColor = c;
+            styleColorButton(m_coverColorBtn, c);
+            updateSummaryAndPreview();
+        });
+        covSwLay->addWidget(sw);
+    }
+    m_coverColorBtn = new QPushButton(covSwatches);
+    styleColorButton(m_coverColorBtn, m_doc.cover.coverColor);
+    connect(m_coverColorBtn, &QPushButton::clicked, this, [this]() {
+        const QColor c = QColorDialog::getColor(m_doc.cover.coverColor, this, tr("Cover Material Color"));
+        if (c.isValid()) {
+            m_doc.cover.coverColor = c;
+            styleColorButton(m_coverColorBtn, c);
+            updateSummaryAndPreview();
+        }
+    });
+    covSwLay->addWidget(m_coverColorBtn);
+    covSwLay->addStretch(1);
+    covForm->addRow(tr("Cover Color"), covSwatches);
+
+    // Typography & Text Color
+    auto *typoRow = new QWidget(covCard);
+    auto *typoLay = new QHBoxLayout(typoRow);
+    typoLay->setContentsMargins(0, 0, 0, 0);
+    typoLay->setSpacing(8);
+    m_fontStyleCombo = new QComboBox(typoRow);
+    m_fontStyleCombo->addItems({tr("Modern Sans"), tr("Editorial Serif"), tr("Studio Mono")});
+    m_fontStyleCombo->setCurrentIndex(m_doc.cover.fontStyle);
+    connect(m_fontStyleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        m_doc.cover.fontStyle = idx;
+        updateSummaryAndPreview();
+    });
+    m_textColorBtn = new QPushButton(typoRow);
+    styleColorButton(m_textColorBtn, m_doc.cover.textColor);
+    m_textColorBtn->setToolTip(tr("Cover Text Color"));
+    connect(m_textColorBtn, &QPushButton::clicked, this, [this]() {
+        const QColor c = QColorDialog::getColor(m_doc.cover.textColor, this, tr("Cover Text Color"));
+        if (c.isValid()) {
+            m_doc.cover.textColor = c;
+            styleColorButton(m_textColorBtn, c);
+            updateSummaryAndPreview();
+        }
+    });
+    typoLay->addWidget(m_fontStyleCombo, 1);
+    typoLay->addWidget(m_textColorBtn);
+    covForm->addRow(tr("Typography"), typoRow);
+
+    // Cover Artwork Picker + Fit + Opacity
+    auto *artRow = new QWidget(covCard);
+    auto *artLay = new QHBoxLayout(artRow);
+    artLay->setContentsMargins(0, 0, 0, 0);
+    artLay->setSpacing(6);
+    auto *pickArtBtn = new QPushButton(tr("Choose Image / .kra…"), artRow);
+    pickArtBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    connect(pickArtBtn, &QPushButton::clicked, this, [this]() {
+        const QString f = QFileDialog::getOpenFileName(
+            this,
+            tr("Choose Cover Artwork"),
+            QString(),
+            tr("Artworks & Images (*.kra *.krz *.ora *.png *.jpg *.jpeg *.webp *.bmp)"));
+        if (!f.isEmpty()) {
+            m_pendingCoverSourcePath = f;
+            m_coverPreviewImg = MCanvasSketchbookStore::loadArtworkOrImageFile(f);
+            updateSummaryAndPreview();
+        }
+    });
+    auto *clearArtBtn = new QPushButton(tr("Clear"), artRow);
+    clearArtBtn->setObjectName(QStringLiteral("mcanvasChipBtn"));
+    connect(clearArtBtn, &QPushButton::clicked, this, [this]() {
+        m_pendingCoverSourcePath.clear();
+        m_doc.cover.coverImageRelPath.clear();
+        m_coverPreviewImg = QImage();
+        updateSummaryAndPreview();
+    });
+    m_coverImgFitCombo = new QComboBox(artRow);
+    m_coverImgFitCombo->addItems({tr("Framed Inset"), tr("Full Bleed"), tr("Top Half")});
+    m_coverImgFitCombo->setCurrentIndex(m_doc.cover.coverImageFit);
+    connect(m_coverImgFitCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        m_doc.cover.coverImageFit = idx;
+        updateSummaryAndPreview();
+    });
+    artLay->addWidget(pickArtBtn);
+    artLay->addWidget(clearArtBtn);
+    artLay->addWidget(m_coverImgFitCombo, 1);
+    covForm->addRow(tr("Cover Art"), artRow);
+
+    m_coverImgOpacitySlider = new QSlider(Qt::Horizontal, covCard);
+    m_coverImgOpacitySlider->setRange(15, 100);
+    m_coverImgOpacitySlider->setValue(qRound(m_doc.cover.coverImageOpacity * 100.0));
+    connect(m_coverImgOpacitySlider, &QSlider::valueChanged, this, [this](int v) {
+        m_doc.cover.coverImageOpacity = v / 100.0;
+        updateSummaryAndPreview();
+    });
+    covForm->addRow(tr("Art Opacity"), m_coverImgOpacitySlider);
+
+    // Elastic Band & Ribbon Bookmark
+    auto *accRow = new QWidget(covCard);
+    auto *accLay = new QHBoxLayout(accRow);
+    accLay->setContentsMargins(0, 0, 0, 0);
+    accLay->setSpacing(10);
+    m_elasticBandCheck = new QCheckBox(tr("Elastic Strap"), accRow);
+    m_elasticBandCheck->setChecked(m_doc.cover.showElasticBand);
+    connect(m_elasticBandCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_doc.cover.showElasticBand = on;
+        updateSummaryAndPreview();
+    });
+    m_ribbonCheck = new QCheckBox(tr("Ribbon Bookmark"), accRow);
+    m_ribbonCheck->setChecked(m_doc.cover.showRibbon);
+    connect(m_ribbonCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_doc.cover.showRibbon = on;
+        updateSummaryAndPreview();
+    });
+    m_ribbonColorBtn = new QPushButton(accRow);
+    styleColorButton(m_ribbonColorBtn, m_doc.cover.ribbonColor);
+    m_ribbonColorBtn->setToolTip(tr("Ribbon Color"));
+    connect(m_ribbonColorBtn, &QPushButton::clicked, this, [this]() {
+        const QColor c = QColorDialog::getColor(m_doc.cover.ribbonColor, this, tr("Ribbon Bookmark Color"));
+        if (c.isValid()) {
+            m_doc.cover.ribbonColor = c;
+            styleColorButton(m_ribbonColorBtn, c);
+            updateSummaryAndPreview();
+        }
+    });
+    accLay->addWidget(m_elasticBandCheck);
+    accLay->addWidget(m_ribbonCheck);
+    accLay->addWidget(m_ribbonColorBtn);
+    accLay->addStretch(1);
+    covForm->addRow(tr("Details"), accRow);
+
+    covOuter->addWidget(covCard);
+    covOuter->addStretch(1);
+    covScroll->setWidget(covPage);
+    m_tabs->addWidget(covScroll);
+
+    m_tabs->setCurrentIndex(qBound(0, initialTab, 2));
+    root->addWidget(m_tabs, 1);
+
+    // ===== Bottom Summary & Action Row =====
+    m_summaryLabel = new QLabel(frame);
+    m_summaryLabel->setStyleSheet(QStringLiteral(
+        "color: #AEAEB2; font-size: 11px; background: transparent; border: none;"));
+    root->addWidget(m_summaryLabel);
+
+    auto *btnRow = new QHBoxLayout();
+    btnRow->setSpacing(10);
+    auto *cancelBtn = new QPushButton(tr("Cancel"), frame);
+    cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+
+    auto *okBtn = new QPushButton(creatingNew ? tr("Create Sketchbook") : tr("Apply Changes"), frame);
+    okBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    okBtn->setDefault(true);
+    connect(okBtn, &QPushButton::clicked, this, [this]() {
+        m_doc.unitIndex = m_currentUnit;
+        m_doc.dpi = m_dpiSpin->value();
+        m_doc.pageWidthPx = qBound(100, qRound(unitToPixels(m_widthSpin->value(), m_currentUnit, m_doc.dpi)), 20000);
+        m_doc.pageHeightPx = qBound(100, qRound(unitToPixels(m_heightSpin->value(), m_currentUnit, m_doc.dpi)), 20000);
+        if (m_doc.cover.title.trimmed().isEmpty()) {
+            m_doc.cover.title = tr("My Sketchbook");
+        }
+        accept();
+    });
+
+    btnRow->addWidget(cancelBtn);
+    btnRow->addStretch(1);
+    btnRow->addWidget(okBtn);
+    root->addLayout(btnRow);
+
+    updateSummaryAndPreview();
+}
+
+int MCanvasSketchbookPropertiesDialog::initialPageCount() const
+{
+    return m_initialPagesSpin ? m_initialPagesSpin->value() : m_doc.pages.size();
+}
+
+void MCanvasSketchbookPropertiesDialog::applyPageSizePreset(int wPx, int hPx, double dpi)
+{
+    m_updatingSpins = true;
+    m_dpiSpin->setValue(dpi);
+    m_widthSpin->setValue(pixelsToUnit(wPx, m_currentUnit, dpi));
+    m_heightSpin->setValue(pixelsToUnit(hPx, m_currentUnit, dpi));
+    m_updatingSpins = false;
+    updateSummaryAndPreview();
+}
+
+void MCanvasSketchbookPropertiesDialog::onUnitChanged(int newUnit)
+{
+    const qreal dpi = m_dpiSpin->value();
+    const qreal wPx = unitToPixels(m_widthSpin->value(), m_currentUnit, dpi);
+    const qreal hPx = unitToPixels(m_heightSpin->value(), m_currentUnit, dpi);
+    m_currentUnit = qBound(0, newUnit, 3);
+    m_updatingSpins = true;
+    m_widthSpin->setDecimals(m_currentUnit == 0 ? 0 : 2);
+    m_heightSpin->setDecimals(m_currentUnit == 0 ? 0 : 2);
+    m_widthSpin->setValue(pixelsToUnit(wPx, m_currentUnit, dpi));
+    m_heightSpin->setValue(pixelsToUnit(hPx, m_currentUnit, dpi));
+    m_updatingSpins = false;
+    updateSummaryAndPreview();
+}
+
+void MCanvasSketchbookPropertiesDialog::onSwapDimensions()
+{
+    m_updatingSpins = true;
+    const double w = m_widthSpin->value();
+    const double h = m_heightSpin->value();
+    m_widthSpin->setValue(h);
+    m_heightSpin->setValue(w);
+    m_updatingSpins = false;
+    updateSummaryAndPreview();
+}
+
+void MCanvasSketchbookPropertiesDialog::refreshCoverPreviewImage()
+{
+    if (!m_pendingCoverSourcePath.isEmpty()) {
+        m_coverPreviewImg = MCanvasSketchbookStore::loadArtworkOrImageFile(m_pendingCoverSourcePath);
+    } else if (!m_doc.cover.coverImageRelPath.isEmpty()) {
+        m_coverPreviewImg = MCanvasSketchbookStore::loadArtworkOrImageFile(
+            m_doc.assetAbsolutePath(m_doc.cover.coverImageRelPath));
+    } else {
+        m_coverPreviewImg = QImage();
+    }
+}
+
+void MCanvasSketchbookPropertiesDialog::updateSummaryAndPreview()
+{
+    if (m_updatingSpins) return;
+    const double dpi = m_dpiSpin->value();
+    m_doc.dpi = dpi;
+    m_doc.pageWidthPx = qBound(100, qRound(unitToPixels(m_widthSpin->value(), m_currentUnit, dpi)), 20000);
+    m_doc.pageHeightPx = qBound(100, qRound(unitToPixels(m_heightSpin->value(), m_currentUnit, dpi)), 20000);
+
+    const QString modeStr = (m_doc.layoutMode == MCanvasBookLayoutMode::TwoPageSpread)
+                                ? tr("Two-Page Spread") : tr("Single Page");
+    m_summaryLabel->setText(tr("Page: %1 × %2 px · %3 ppi · %4 · %5")
+                                .arg(m_doc.pageWidthPx)
+                                .arg(m_doc.pageHeightPx)
+                                .arg(QString::number(dpi, 'f', 0))
+                                .arg(modeStr, MCanvasSketchbookStore::flipDirectionLabel(m_doc.flipDir)));
+    if (m_coverPreviewWidget) {
+        m_coverPreviewWidget->update();
+    }
+}
+
+bool MCanvasSketchbookPropertiesDialog::eventFilter(QObject *watched, QEvent *event)
+{
+#ifndef Q_OS_ANDROID
+    if (watched == m_dragHeader && event->type() == QEvent::MouseButtonPress) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton && windowHandle()) {
+            windowHandle()->startSystemMove();
+            return true;
+        }
+    }
+#endif
+    return QDialog::eventFilter(watched, event);
+}
+
+// =============================================================================
+// Export Options Dialog (PDF & Web Flipbook)
+// =============================================================================
+MCanvasSketchbookExportDialog::MCanvasSketchbookExportDialog(Mode mode,
+                                                             const MCanvasSketchbookDoc &doc,
+                                                             QWidget *parent)
+    : QDialog(parent)
+    , m_mode(mode)
+{
+    setWindowTitle(mode == PdfMode ? tr("Export Sketchbook as PDF") : tr("Export Sketchbook for Web"));
+    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    setModal(true);
+    setProperty("mcanvasDecorated", true);
+    setProperty("mcanvasFrameless", true);
+    resize(420, mode == PdfMode ? 330 : 240);
+
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    auto *frame = new QFrame(this);
+    frame->setObjectName(QStringLiteral("mcanvasDialogFrame"));
+    outer->addWidget(frame);
+
+    auto *root = new QVBoxLayout(frame);
+    root->setContentsMargins(20, 18, 20, 18);
+    root->setSpacing(12);
+
+    auto *title = new QLabel(mode == PdfMode ? tr("Export PDF") : tr("Export Interactive Web Book"), frame);
+    title->setStyleSheet(QStringLiteral("color:#FFFFFF; font-size:17px; font-weight:700; background:transparent; border:none;"));
+    root->addWidget(title);
+
+    auto *card = new QFrame(frame);
+    card->setObjectName(QStringLiteral("mcanvasCard"));
+    auto *lay = new QVBoxLayout(card);
+    lay->setContentsMargins(14, 14, 14, 14);
+    lay->setSpacing(10);
+
+    if (mode == PdfMode) {
+        m_spreadsCheck = new QCheckBox(tr("Export as Two-Page Spreads"), card);
+        m_spreadsCheck->setChecked(doc.layoutMode == MCanvasBookLayoutMode::TwoPageSpread);
+        m_spreadsCheck->setEnabled(doc.layoutMode == MCanvasBookLayoutMode::TwoPageSpread);
+        lay->addWidget(m_spreadsCheck);
+
+        m_coverCheck = new QCheckBox(tr("Include Designed Front Cover"), card);
+        m_coverCheck->setChecked(true);
+        lay->addWidget(m_coverCheck);
+
+        m_spineCheck = new QCheckBox(tr("Include Paper Texture & Spine Shading"), card);
+        m_spineCheck->setChecked(true);
+        lay->addWidget(m_spineCheck);
+
+        m_pageNumCheck = new QCheckBox(tr("Include Page Numbers"), card);
+        m_pageNumCheck->setChecked(true);
+        lay->addWidget(m_pageNumCheck);
+
+        auto *dpiRow = new QHBoxLayout();
+        dpiRow->addWidget(new QLabel(tr("Export Resolution:"), card));
+        m_dpiCombo = new QComboBox(card);
+        m_dpiCombo->addItem(tr("150 DPI (Web / Fast)"), 150);
+        m_dpiCombo->addItem(tr("300 DPI (Print Quality)"), 300);
+        m_dpiCombo->setCurrentIndex(1);
+        dpiRow->addWidget(m_dpiCombo, 1);
+        lay->addLayout(dpiRow);
+    } else {
+        auto *info = new QLabel(
+            tr("Generates a responsive interactive HTML5 flipbook with 3D page turns, animated GIFs, and native HTML5 video playback."),
+            card);
+        info->setWordWrap(true);
+        info->setStyleSheet(QStringLiteral("color:#AEAEB2; font-size:12px; background:transparent; border:none;"));
+        lay->addWidget(info);
+
+        m_webFormatCombo = new QComboBox(card);
+        m_webFormatCombo->addItem(tr("Single Self-Contained .html File (share anywhere)"), true);
+        m_webFormatCombo->addItem(tr("Web Folder (index.html + assets/ — best for hosting & large videos)"), false);
+        lay->addWidget(m_webFormatCombo);
+    }
+    root->addWidget(card, 1);
+
+    auto *btnRow = new QHBoxLayout();
+    auto *cancelBtn = new QPushButton(tr("Cancel"), frame);
+    cancelBtn->setObjectName(QStringLiteral("mcanvasSecondaryBtn"));
+    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+
+    auto *goBtn = new QPushButton(mode == PdfMode ? tr("Choose PDF Location…") : tr("Choose Export Location…"), frame);
+    goBtn->setObjectName(QStringLiteral("mcanvasPrimaryBtn"));
+    goBtn->setDefault(true);
+    connect(goBtn, &QPushButton::clicked, this, &QDialog::accept);
+
+    btnRow->addWidget(cancelBtn);
+    btnRow->addStretch(1);
+    btnRow->addWidget(goBtn);
+    root->addLayout(btnRow);
+}
+
+MCanvasSketchbookExport::PdfExportOptions MCanvasSketchbookExportDialog::pdfOptions() const
+{
+    MCanvasSketchbookExport::PdfExportOptions o;
+    if (m_spreadsCheck) o.twoPageSpreads = m_spreadsCheck->isChecked();
+    if (m_coverCheck) o.includeCover = m_coverCheck->isChecked();
+    if (m_spineCheck) o.includeSpineShading = m_spineCheck->isChecked();
+    if (m_pageNumCheck) o.includePageNumbers = m_pageNumCheck->isChecked();
+    if (m_dpiCombo) o.dpi = m_dpiCombo->currentData().toInt();
+    return o;
+}
+
+MCanvasSketchbookExport::WebExportOptions MCanvasSketchbookExportDialog::webOptions() const
+{
+    MCanvasSketchbookExport::WebExportOptions o;
+    if (m_webFormatCombo) o.singleFileHtml = m_webFormatCombo->currentData().toBool();
+    return o;
+}
+
+#include "moc_MCanvasSketchbookDialogs.cpp"

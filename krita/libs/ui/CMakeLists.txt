@@ -60,6 +60,10 @@ set(kritaui_LIB_SRCS
     mcanvas/MCanvasPopover.cpp
     mcanvas/MCanvasSheets.cpp
     mcanvas/MCanvasNewCanvasDialog.cpp
+    mcanvas/MCanvasSketchbookModel.cpp
+    mcanvas/MCanvasSketchbookExport.cpp
+    mcanvas/MCanvasSketchbookDialogs.cpp
+    mcanvas/MCanvasSketchbookWidget.cpp
     mcanvas/MCanvasGalleryWidget.cpp
     mcanvas/MCanvasOverlay.cpp
 

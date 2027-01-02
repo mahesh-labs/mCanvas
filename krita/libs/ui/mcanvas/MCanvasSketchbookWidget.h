@@ -1,0 +1,111 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef MCANVAS_SKETCHBOOK_WIDGET_H
+#define MCANVAS_SKETCHBOOK_WIDGET_H
+
+#include "MCanvasSketchbookModel.h"
+
+#include <QWidget>
+
+class KisMainWindow;
+class MCanvasBookStage;
+class QFrame;
+class QGridLayout;
+class QLabel;
+class QPushButton;
+class QScrollArea;
+class QSlider;
+class QStackedWidget;
+class QToolButton;
+
+/**
+ * Full-window tactile Sketchbook Studio hosted inside KisMainWindow:
+ *  - Moleskine-style open 2-page spread or single-page sketchpad
+ *  - 3D spine-hinged page flips in all 4 directions (RTL, LTR, Up, Down)
+ *  - Drag/drop & import of .kra artworks, images, animated GIFs, videos, and text notes
+ *  - Freeform move/resize/rotate/Multiply-blend arrangement on pages
+ *  - Edit Book/Page/Flip/Cover properties anytime
+ *  - Distraction-free Book Reader Preview mode
+ *  - Export as PDF (300 DPI) and interactive HTML5 Web Flipbook
+ */
+class MCanvasSketchbookWidget : public QWidget
+{
+    Q_OBJECT
+
+public:
+    explicit MCanvasSketchbookWidget(KisMainWindow *mainWindow, QWidget *parent = nullptr);
+    ~MCanvasSketchbookWidget() override;
+
+    void openSketchbook(const MCanvasSketchbookDoc &doc);
+    bool hasOpenSketchbook() const { return !m_doc.bundleDir.isEmpty(); }
+    const MCanvasSketchbookDoc &document() const { return m_doc; }
+
+Q_SIGNALS:
+    void closedAndSaved();
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+
+private Q_SLOTS:
+    void onSave();
+    void onBackToGallery();
+    void onOpenProperties(int initialTab = 0);
+    void onImportMediaDialog();
+    void onImportFromRecents();
+    void onAddTextNote();
+    void onAddPages();
+    void onTogglePreviewMode(bool preview);
+    void onSwitchTopMode(int mode); // 0=Cover, 1=Pages, 2=Overview
+    void onExportPdf();
+    void onExportWeb();
+    void onSelectionChanged(int pageIndex, const QString &itemId);
+    void onViewIndexChanged();
+
+private:
+    void markDirty();
+    void rebuildOverviewGrid();
+    void updateTopAndBottomBars();
+    int activeEditPageIndex() const;
+
+    KisMainWindow *m_mainWindow {nullptr};
+    MCanvasSketchbookDoc m_doc;
+    bool m_dirty {false};
+    bool m_previewMode {false};
+
+    // Header chrome
+    QWidget *m_headerBar {nullptr};
+    QLabel *m_titleLabel {nullptr};
+    QLabel *m_saveDot {nullptr};
+    QPushButton *m_coverModeBtn {nullptr};
+    QPushButton *m_bookModeBtn {nullptr};
+    QPushButton *m_overviewModeBtn {nullptr};
+    QPushButton *m_previewBtn {nullptr};
+    QPushButton *m_propsBtn {nullptr};
+
+    // Center content stack: 0 = 3D Book Stage, 1 = Page Overview Grid
+    QStackedWidget *m_centerStack {nullptr};
+    MCanvasBookStage *m_stage {nullptr};
+    QScrollArea *m_overviewScroll {nullptr};
+    QWidget *m_overviewContainer {nullptr};
+    QGridLayout *m_overviewGrid {nullptr};
+
+    // Contextual selected-item floating bar
+    QFrame *m_itemBar {nullptr};
+    QPushButton *m_multiplyBtn {nullptr};
+    QPushButton *m_playPauseBtn {nullptr};
+    QSlider *m_itemOpacitySlider {nullptr};
+    int m_selPageIndex {-1};
+    QString m_selItemId;
+
+    // Bottom floating pill toolbar beneath the spine
+    QFrame *m_bottomPill {nullptr};
+    QToolButton *m_prevBtn {nullptr};
+    QLabel *m_pageIndicator {nullptr};
+    QToolButton *m_nextBtn {nullptr};
+    QWidget *m_editControlsGroup {nullptr};
+};
+
+#endif // MCANVAS_SKETCHBOOK_WIDGET_H

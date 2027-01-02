@@ -15,6 +15,7 @@
 class KisMainWindow;
 class MCanvasGalleryWidget;
 class MCanvasPopover;
+class MCanvasSketchbookWidget;
 class MCanvasToastHost;
 class MCanvasTouchSlider;
 class KoColor;
@@ -151,6 +152,7 @@ private:
 
     KisMainWindow *m_mainWindow {nullptr};
     MCanvasGalleryWidget *m_galleryWidget {nullptr};
+    MCanvasSketchbookWidget *m_sketchbookWidget {nullptr};
     MCanvasPopover *m_popover {nullptr};
 
     // Draggable / Snappable HUD Boxes (each with drag grip at the END!)
